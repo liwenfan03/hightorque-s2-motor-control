@@ -1,0 +1,392 @@
+// Offline tests (no hardware).
+//   1. frames captured on OUR motors 2026-11-30 (4530_02 = ID 1, 5036_02 = ID 2, fw 0.6.0)
+//   2. examples of 《高擎S2电机 FDCAN 通信协议解析手册》 v1.0 (section numbers below)
+//   3. byte arrays of the vendor SDK (motor_fdcan_h730 @ 9041aca, src/hightorque_fdcan/hightorque_fdcan.c)
+//   4. the adapter text protocol against a fake adapter on a pseudo terminal
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+
+#include "hts2/adapter.hpp"
+#include "hts2/protocol.hpp"
+
+using namespace hts2;
+
+static int g_failed = 0;
+static int g_passed = 0;
+
+static void check(const char* name, bool ok) {
+  if (ok) {
+    g_passed++;
+  } else {
+    g_failed++;
+    std::printf("FAIL %s\n", name);
+  }
+}
+
+static void check_bytes(const char* name, const Bytes& got, const std::string& want_hex) {
+  const Bytes want = from_hex(want_hex);
+  if (got == want) {
+    g_passed++;
+    return;
+  }
+  g_failed++;
+  std::printf("FAIL %s\n  got  %s\n  want %s\n", name, to_hex(got).c_str(), to_hex(want).c_str());
+}
+
+static void check_near(const char* name, std::optional<double> got, double want, double tol = 1e-5) {
+  if (got && std::fabs(*got - want) <= tol) {
+    g_passed++;
+    return;
+  }
+  g_failed++;
+  if (got) {
+    std::printf("FAIL %s: got %.9g want %.9g\n", name, *got, want);
+  } else {
+    std::printf("FAIL %s: missing, want %.9g\n", name, want);
+  }
+}
+
+static void check_id(const char* name, uint32_t got, uint32_t want) {
+  if (got == want) {
+    g_passed++;
+    return;
+  }
+  g_failed++;
+  std::printf("FAIL %s: got 0x%x want 0x%x\n", name, got, want);
+}
+
+static MotorState parse(uint32_t id, const std::string& hex, bool* ok = nullptr) {
+  MotorState s;
+  const bool r = parse_reply(id, from_hex(hex), s);
+  if (ok) *ok = r;
+  return s;
+}
+
+// ---------------------------------------------------------------------------------------------
+static void test_hardware_frames() {
+  // Requests that were sent with tools ht4_probe.py and got the replies below (motors did not move).
+  check_id("hw: version request id", send_id(fw_version().type, 1), 0x18001);
+  check_bytes("hw: version request", fw_version().data, "0004");
+  check_bytes("hw: model request", model().data, "0007");
+  check_bytes("hw: hw request", hw_version().data, "0005");
+  check_id("hw: state request id", send_id(DataType::Float, 2), 0x38002);
+  check_bytes("hw: state request", query(DataType::Float, Query::State).data, "000B");
+  check_bytes("hw: temp request", query(DataType::Float, Query::StateTemp).data, "000C");
+
+  bool ok = false;
+  MotorState s = parse(0x10100, "04000600", &ok);
+  check("hw: fw version parsed", ok && s.id == 1 && s.fw_version && s.fw_version->str() == "0.6.0");
+  s = parse(0x10100, "05000001", &ok);
+  check("hw: hw version parsed", ok && s.hw_version && s.hw_version->str() == "1.0.0");
+  s = parse(0x10100, "0707343533305F3032000000", &ok);
+  check("hw: model 4530_02", ok && s.id == 1 && s.model && *s.model == "4530_02");
+  s = parse(0x10200, "0707353033365F3032000000", &ok);
+  check("hw: model 5036_02", ok && s.id == 2 && s.model && *s.model == "5036_02");
+
+  s = parse(0x30100, "0B01009B9CE33EEEF58438B23D2ABE00", &ok);
+  check("hw: state ID1 parsed", ok && s.id == 1 && s.type == DataType::Float && s.mode == 0x01 && s.fault == 0);
+  check_near("hw: state ID1 pos", s.position, 0.44455, 1e-5);
+  check_near("hw: state ID1 vel", s.velocity, 0.00006, 1e-5);
+  check_near("hw: state ID1 tqe", s.torque, -0.16625, 1e-5);
+  s = parse(0x30200, "0B01005BB022BE72200AB908E4113E00", &ok);
+  check("hw: state ID2 parsed", ok && s.id == 2 && s.mode == 0x01);
+  check_near("hw: state ID2 pos", s.position, -0.15888, 1e-5);
+  check_near("hw: state ID2 tqe", s.torque, 0.14247, 1e-5);
+
+  s = parse(0x30100, "0C0100F621DD41A49CE33E60BCF738177E32BE00", &ok);
+  check("hw: temp ID1 parsed", ok && s.mode == 0x01 && s.fault == 0);
+  check_near("hw: temp ID1 temperature", s.temperature, 27.64158, 1e-4);
+  check_near("hw: temp ID1 pos", s.position, 0.44455, 1e-5);
+  s = parse(0x30200, "0C01009A8AC54115B022BE846176B9F68E123E00", &ok);
+  check_near("hw: temp ID2 temperature", s.temperature, 24.69268, 1e-4);
+  check_near("hw: temp ID2 pos", s.position, -0.15887, 1e-5);
+
+  // The OLD-protocol query that made the motors spin, decoded with the new protocol:
+  // ID 0x8001 = type 0 (undocumented), 1C = velocity mode, 04 = reply fw version,
+  // 00 17 = int16 0x1700 = 5888 -> 5888 / 4000 = 1.47 turns/s.
+  const IdInfo old = decode_id(0x8001);
+  check("hw: old query id is type 0", old.type_bits == 0 && old.control && old.target == 1);
+  check("hw: old query = velocity mode", from_hex("1C0400170D")[0] == static_cast<uint8_t>(Mode::Velocity));
+  check_near("hw: old query velocity", 0x1700 / kVelScale.int16, 1.472, 1e-3);
+  // Reply of type 0 (0x100) is refused by the parser.
+  parse(0x100, "04000600", &ok);
+  check("hw: type-0 reply refused", !ok);
+}
+
+// ---------------------------------------------------------------------------------------------
+static void test_pdf_examples() {
+  // §1.1 table: send / reply IDs
+  check_id("pdf 1.1 int16 send", send_id(DataType::Int16, 1), 0x18001);
+  check_id("pdf 1.1 int32 send", send_id(DataType::Int32, 9), 0x28009);
+  check_id("pdf 1.1 float send", send_id(DataType::Float, 7), 0x38007);
+  check("pdf 1.1 int32 reply 0x20900", decode_id(0x20900).sender == 9 && decode_id(0x20900).type_bits == 2 &&
+                                            !decode_id(0x20900).control);
+  check("pdf 1.1 float reply 0x30700", decode_id(0x30700).sender == 7 && decode_id(0x30700).type_bits == 3);
+  // MIT row (CAN_MIT bit 18, for CAN 2.0; we do not use it): 0x58012 -> reply 0x11200
+  check("pdf 1.1 CAN_MIT id", decode_id(0x58012).target == 0x12 && decode_id(0x58012).type_bits == 1 &&
+                                  ((0x58012 >> 18) & 1) == 1);
+
+  // §1.2.1 velocity int16 0.1 turns/s: 0x18001  1C 0B 90 01
+  check_bytes("pdf 1.2.1 velocity int16", velocity(DataType::Int16, 0.1).data, "1C0B9001");
+  // §1.2.2 POS_VEL_TQE int32: 0.5 turns, 0.5 turns/s, 1.0 Nm
+  check_bytes("pdf 1.2.2 pos_vel_tqe int32", pos_vel_tqe(DataType::Int32, 0.5, 0.5, 1.0).data,
+              "1F0B50C3000050C30000E8030000");
+  // §1.2.3 MIT int16: pos 0, vel 0, tqe 0, Kp 10, Kd 1   (Kp raw 100 = 64 00, Kd raw 10)
+  check_bytes("pdf 1.2.3 mit int16", mit(DataType::Int16, 0, 0, 0, 10, 1).data, "210B0000000000006400" "0A00");
+  // §1.2.3 MIT int32: Kp 30 -> 30 75 00 00, Kd 3 -> B8 0B 00 00
+  check_bytes("pdf 1.2.3 mit int32", mit(DataType::Int32, 0, 0, 0, 30, 3).data,
+              "210B" "00000000" "00000000" "00000000" "30750000" "B80B0000");
+
+  // §1.4.2 reply 0x0B int16: 0B 1C 00 C8 00 90 01 03 00
+  bool ok = false;
+  MotorState s = parse(0x10100, "0B1C00C80090010300", &ok);
+  check("pdf 1.4.2 parsed", ok && s.id == 1 && s.mode == 0x1C && s.fault == 0);
+  check_near("pdf 1.4.2 pos", s.position, 0.02);
+  check_near("pdf 1.4.2 vel", s.velocity, 0.1);
+  check_near("pdf 1.4.2 tqe", s.torque, 0.03);
+  // §1.4.3 reply 0x0C int16: 0C 1C 00 FA 00 C8 00 90 01 03 00 (temperature 2 bytes, 25.0 C)
+  s = parse(0x10100, "0C1C00FA00C80090010300", &ok);
+  check("pdf 1.4.3 parsed", ok && s.mode == 0x1C);
+  check_near("pdf 1.4.3 temp", s.temperature, 25.0);
+  check_near("pdf 1.4.3 pos", s.position, 0.02);
+  check_near("pdf 1.4.3 tqe", s.torque, 0.03);
+
+  // §2: stop / brake carry a query code
+  check_bytes("pdf 2.1 stop int16", stop(DataType::Int16).data, "010B");
+  check_bytes("pdf 2.2 brake float", brake(DataType::Float).data, "180B");
+
+  // §3 system commands
+  check_bytes("pdf 3.1 reset", sys_reset().data, "030301");
+  check_bytes("pdf 3.2 save", sys_conf_write().data, "030302");
+  check_bytes("pdf 3.3 rezero", sys_rezero().data, "030303");
+  check_bytes("pdf 3.4 set id 2", sys_set_id(2).data, "03030402");
+  check_bytes("pdf 3.5 timed return 1000 us", sys_timed_return(Query::State, 1000).data, "0300050BE8030000");
+  check("pdf 3 system commands are int16", sys_reset().type == DataType::Int16 && sys_set_id(3).type == DataType::Int16);
+  s = parse(0x10100, "0300", &ok);
+  check("pdf 3 ack parsed", ok && s.system_result && *s.system_result == 0);
+
+  // §5.1.1 version 04 08 01 00 -> 0.1.8 ; §5.1.3 model 07 07 35 30 33 36 5F 30 32 -> 5036_02
+  s = parse(0x10200, "04080100", &ok);
+  check("pdf 5.1.1 version 0.1.8", ok && s.fw_version && s.fw_version->str() == "0.1.8");
+  s = parse(0x10200, "0707353033365F3032", &ok);
+  check("pdf 5.1.3 model", ok && s.model && *s.model == "5036_02");
+
+  // §4.3 0x0E int16: 0E fault pos vel tqe
+  s = parse(0x10100, "0E00C80090010300", &ok);
+  check("pdf 4.3 0x0E parsed", ok && !s.mode && s.fault == 0);
+  check_near("pdf 4.3 0x0E pos", s.position, 0.02);
+  // §1.4.1 0x0F int16 (PDF only): 0F fault busV mosT motorT ; 24.0 V = 240, 30.5 C = 305, 28.0 C = 280
+  s = parse(0x10100, "0F00F00031011801", &ok);
+  check("pdf 1.4.1 0x0F parsed", ok && s.fault == 0);
+  check_near("pdf 1.4.1 0x0F bus V", s.bus_voltage, 24.0);
+  check_near("pdf 1.4.1 0x0F mos T", s.mos_temp, 30.5);
+  check_near("pdf 1.4.1 0x0F motor T", s.motor_temp, 28.0);
+}
+
+// ---------------------------------------------------------------------------------------------
+static Bytes f32(float v) {
+  Bytes b(4);
+  std::memcpy(b.data(), &v, 4);
+  return b;
+}
+static std::string hexf(float v) { return to_hex(f32(v)); }
+
+static void test_vendor_arrays() {
+  // hightorque_stop_float / brake_float / request_state_float
+  check_bytes("vendor stop float", stop(DataType::Float).data, "010B");
+  check_bytes("vendor brake int32", brake(DataType::Int32).data, "180B");
+  check_bytes("vendor request_state", query(DataType::Int32, Query::State).data, "000B");
+  // hightorque_dq_volt_float(d = 0, q = 0.3): 19 0B <0.0f> <0.3f>
+  check_bytes("vendor volt float", voltage(DataType::Float, 0.3).data, "190B" + hexf(0.0f) + hexf(0.3f));
+  // motor_dq_current int16 0.5 A -> raw 5: 1A 0B 00 00 05 00
+  check_bytes("vendor current int16", current(DataType::Int16, 0.5).data, "1A0B00000500");
+  // torque float 0.25 Nm
+  check_bytes("vendor torque float", torque(DataType::Float, 0.25).data, "1B0B" + hexf(0.25f));
+  // torque int32 -1.5 Nm -> -1500
+  check_bytes("vendor torque int32 negative", torque(DataType::Int32, -1.5).data, "1B0B24FAFFFF");
+  // velocity float 0.1 (vendor test_motor case 3)
+  check_bytes("vendor velocity float", velocity(DataType::Float, 0.1).data, "1C0B" + hexf(0.1f));
+  // position int16 0.5 turn -> 5000
+  check_bytes("vendor position int16", position(DataType::Int16, 0.5).data, "1D0B8813");
+  // vel_acc int16: 0.1 turns/s (400), 1.0 turns/s^2 (1000)
+  check_bytes("vendor vel_acc int16", vel_acc(DataType::Int16, 0.1, 1.0).data, "1E0B9001E803");
+  // pos_vel_tqe without max torque = vendor motor_pos_vel: 100000.0f / 0x7FFFFFFF / 0x7FFF
+  check_bytes("vendor pos_vel float unlimited", pos_vel_tqe(DataType::Float, 0, 0, std::nullopt).data,
+              "1F0B" + hexf(0.0f) + hexf(0.0f) + hexf(100000.0f));
+  check_bytes("vendor pos_vel int32 unlimited", pos_vel_tqe(DataType::Int32, 0, 0, std::nullopt).data,
+              "1F0B0000000000000000FFFFFF7F");
+  check_bytes("vendor pos_vel int16 unlimited", pos_vel_tqe(DataType::Int16, 0, 0, std::nullopt).data, "1F0B00000000FF7F");
+  // pos_vel_acc int32: 1 turn, 0.5 turns/s, 2 turns/s^2
+  check_bytes("vendor pos_vel_acc int32", pos_vel_acc(DataType::Int32, 1.0, 0.5, 2.0).data,
+              "200BA086010050C30000400D0300");
+  // MIT float lengths: 2 + 5 * 4 = 22 bytes
+  check("vendor mit float length", mit(DataType::Float, 0, 0, 0, 1, 0.1).data.size() == 22);
+
+  // Safety helpers
+  check("query is not motion", !is_motion_or_system(query(DataType::Float, Query::State)));
+  check("version is not motion", !is_motion_or_system(fw_version()));
+  check("stop counts as motion/system", is_motion_or_system(stop(DataType::Float)));
+  check("velocity is motion", is_motion_or_system(velocity(DataType::Float, 0.0)));
+  check("reset is system", is_motion_or_system(sys_reset()));
+
+  // Rounding and clamping (vendor truncates and its negative clamp is broken; we round + clamp)
+  check_bytes("round 0.00016 turns int16 -> 2", position(DataType::Int16, 0.00016).data, "1D0B0200");
+  check_bytes("round 0.00014 turns int16 -> 1", position(DataType::Int16, 0.00014).data, "1D0B0100");
+  check_bytes("clamp +10 turns int16", position(DataType::Int16, 10.0).data, "1D0BFF7F");
+  check_bytes("clamp -10 turns int16", position(DataType::Int16, -10.0).data, "1D0B0080");
+  bool threw = false;
+  try {
+    velocity(DataType::Float, std::nan(""));
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  check("NaN refused", threw);
+  threw = false;
+  try {
+    sys_set_id(127);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  check("set id 127 (broadcast) refused", threw);
+
+  // Replies: control frames and truncated frames are refused
+  bool ok = true;
+  parse(0x38001, "0B0100", &ok);
+  check("control frame refused", !ok);
+  parse(0x30100, "0B0100AABB", &ok);
+  check("short state refused", !ok);
+  parse(0x30100, "99", &ok);
+  check("unknown query refused", !ok);
+  // int32 0x0C: temperature 4 bytes in the vendor code (PDF says 2: unverified)
+  Bytes r = from_hex("0C0100");
+  for (int32_t v : {25000, 50000, 10000, -3000}) {
+    for (int i = 0; i < 4; i++) r.push_back(static_cast<uint8_t>(static_cast<uint32_t>(v) >> (8 * i)));
+  }
+  MotorState s;
+  ok = parse_reply(0x20100, r, s);
+  check("int32 0x0C parsed", ok);
+  check_near("int32 0x0C temp", s.temperature, 25.0);
+  check_near("int32 0x0C pos", s.position, 0.5);
+  check_near("int32 0x0C vel", s.velocity, 0.1);
+  check_near("int32 0x0C tqe", s.torque, -3.0);
+
+  check("dlc 9 -> 12", round_up_dlc(9) == 12);
+  check("dlc 22 -> 24", round_up_dlc(22) == 24);
+  check("dlc 15 -> 16", round_up_dlc(15) == 16);
+}
+
+// ---------------------------------------------------------------------------------------------
+static void test_adapter_format() {
+  Adapter a{Adapter::Offline{}};
+  CanFrame f;
+  f.id = send_id(DataType::Int16, 1);
+  f.data = fw_version().data;
+  check("format: version line", a.format_send(f) == "can send 18001 0004 bF\n");
+  f.id = send_id(DataType::Float, 2);
+  f.data = query(DataType::Float, Query::State).data;
+  check("format: state line", a.format_send(f) == "can send 38002 000B bF\n");
+  // BRS only when enabled on the adapter object
+  a.set_brs(true);
+  check("format: brs on", a.format_send(f) == "can send 38002 000B BF\n");
+  // 22-byte MIT frame padded to 24 with 0x00
+  f.data = mit(DataType::Float, 0, 0, 0, 0, 0).data;
+  const std::string line = a.format_send(f);
+  check("format: mit padded to 24 bytes", line.find(" 210B" + std::string(40, '0') + "0000 ") != std::string::npos);
+  bool threw = false;
+  try {
+    a.command("can send 18001 1C0B9001");
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  check("command() refuses can send", threw);
+
+  BitTiming t{1, 17, 67, 17};
+  check("timing 1M sample point 0.80", std::fabs(t.sample_point() - 0.80) < 1e-9);
+  check("timing 1M bitrate", std::fabs(t.bitrate(85e6) - 1e6) < 1e-3);
+  BitTiming d{1, 4, 12, 4};
+  check("timing 5M sample point 13/17", std::fabs(d.sample_point() - 13.0 / 17) < 1e-9);
+  check("timing 5M bitrate", std::fabs(d.bitrate(85e6) - 5e6) < 1e-3);
+  check("timing auto", BitTiming{}.automatic() && BitTiming{}.sample_point() < 0);
+}
+
+// Fake adapter on a pseudo terminal: answers "can send" with OK + a reply line in the format our
+// adapter really prints ("rcv 30100 <hex> E b F r f-1"), "conf get" with a value.
+static void test_adapter_pty() {
+  const int master = posix_openpt(O_RDWR | O_NOCTTY);
+  if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0) {
+    std::printf("SKIP pty test (no pseudo terminal)\n");
+    return;
+  }
+  const std::string slave = ptsname(master);
+  std::string got_lines;
+  std::thread fake([&] {
+    std::string buf;
+    char c;
+    int lines = 0;
+    while (lines < 3 && ::read(master, &c, 1) == 1) {
+      if (c != '\n') {
+        buf += c;
+        continue;
+      }
+      got_lines += buf + "|";
+      std::string reply;
+      if (buf.rfind("can send 38001 000B", 0) == 0) {
+        reply = "OK\r\nrcv 30100 0B01009B9CE33EEEF58438B23D2ABE00 E b F r f-1\r\n";
+      } else if (buf == "conf get clock.can_hz") {
+        reply = "85000000\r\nOK\r\n";
+      } else if (buf.rfind("can send 18002", 0) == 0) {
+        reply = "OK\r\nrcv 10200 0707353033365F3032000000 E b F r f-1\r\n";
+      } else {
+        reply = "ERR unknown\r\n";
+      }
+      // A real motor needs >= ~500 us; replies faster than Adapter::kMinReplyUs count as late.
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (::write(master, reply.data(), reply.size()) < 0) break;
+      buf.clear();
+      lines++;
+    }
+  });
+  try {
+    Adapter a(slave);
+    CanFrame f;
+    f.id = send_id(DataType::Float, 1);
+    f.data = query(DataType::Float, Query::State).data;
+    auto replies = a.transact({f}, 1, {1}, std::chrono::milliseconds(500));
+    check("pty: one reply", replies.size() == 1);
+    MotorState s;
+    check("pty: reply parsed", !replies.empty() && parse_reply(replies[0].id, replies[0].data, s) && s.id == 1 &&
+                                   s.mode == 0x01);
+    check("pty: fd flag", !replies.empty() && replies[0].fd && !replies[0].brs);
+    check("pty: counters", a.requests_sent(1) == 1 && a.replies_received(1) == 1);
+    check("pty: clock", std::fabs(a.can_clock_hz() - 85e6) < 1);
+    f.id = send_id(DataType::Int16, 2);
+    f.data = model().data;
+    replies = a.transact({f}, 1, {2}, std::chrono::milliseconds(500));
+    check("pty: model reply", replies.size() == 1 && parse_reply(replies[0].id, replies[0].data, s) && s.model &&
+                                  *s.model == "5036_02");
+  } catch (const std::exception& e) {
+    std::printf("FAIL pty: %s\n", e.what());
+    g_failed++;
+  }
+  fake.join();
+  ::close(master);
+  check("pty: lines seen by the fake adapter",
+        got_lines == "can send 38001 000B bF|conf get clock.can_hz|can send 18002 0007 bF|");
+}
+
+int main() {
+  test_hardware_frames();
+  test_pdf_examples();
+  test_vendor_arrays();
+  test_adapter_format();
+  test_adapter_pty();
+  std::printf("%d passed, %d failed\n", g_passed, g_failed);
+  return g_failed ? 1 : 0;
+}

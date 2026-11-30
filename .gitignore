@@ -1,0 +1,5 @@
+build/
+.venv/
+*.csv
+trace*.txt
+.DS_Store

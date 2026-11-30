@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.16)
+project(hightorque_s2 CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+add_library(hts2
+  src/protocol.cpp
+  src/adapter.cpp
+)
+target_include_directories(hts2 PUBLIC include)
+target_compile_options(hts2 PRIVATE -Wall -Wextra)
+
+find_package(Threads REQUIRED)
+enable_testing()
+add_executable(protocol_test tests/protocol_test.cpp)
+target_link_libraries(protocol_test PRIVATE hts2 Threads::Threads)
+target_compile_options(protocol_test PRIVATE -Wall -Wextra)
+add_test(NAME protocol_test COMMAND protocol_test)
