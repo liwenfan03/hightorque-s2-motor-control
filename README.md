@@ -9,9 +9,9 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | 0 | 项目骨架；adapter 通信层（从旧项目复制并改写） | ✅ 完成 |
-| 1 | 协议层，加 golden 测试（实测帧、PDF 例子、厂家代码的字节数组、假 adapter） | ✅ 116 项测试通过（离线） |
-| 2 | 只读工具 `s2_tool`：scan / version / model / query，加身份检查 | 下一步 |
-| 3 | 采样点和带宽测试（只发查询帧） | — |
+| 1 | 协议层，加 golden 测试（实测帧、PDF 例子、厂家代码的字节数组、假 adapter） | ✅ 离线测试通过 |
+| 2 | 只读工具 `s2_tool`：scan / version / query / query-all，stop / brake（带身份检查） | ✅ 硬件验证通过（2026-11-30）：两个电机都找到，身份 OK，所有回复格式和代码一致，stop 正常；0x0F 不支持 |
+| 3 | 采样点和带宽测试（只发查询帧） | 下一步 |
 | 4 | 逐个测厂家的 case（每个都先给方案再跑） | — |
 | 5 | 控制循环和 1 kHz 流水线（position / velocity / torque / impedance），零点，限位 | — |
 | 6 | 一拖多、周期返回 | — |
@@ -32,6 +32,18 @@ cmake -S . -B build
 cmake --build build -j
 ./build/protocol_test
 ```
+
+## s2_tool（阶段 2）
+
+```
+./build/s2_tool adapter                    # adapter 设置（不发 CAN 帧）
+./build/s2_tool scan                       # 对 ID 1..126 发查询 00 0B，找到的再读版本和型号
+./build/s2_tool version                    # 固件、硬件、型号，以及和 config 的身份核对
+./build/s2_tool query --q temp             # 状态，q = state | temp | nomode | power
+./build/s2_tool query-all --id 1           # 所有查询码 × 所有数据类型，原始字节加解码结果
+./build/s2_tool stop --id 1                # 先核对型号，对上了才发 stop
+```
+每个命令都可以加 `--dry-run`：只打印要发的帧，不打开串口。默认 ID 取 config 里的全部电机。
 
 ## 安全规则
 

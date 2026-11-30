@@ -11,13 +11,21 @@ endif()
 add_library(hts2
   src/protocol.cpp
   src/adapter.cpp
+  src/config.cpp
+  src/motor.cpp
 )
 target_include_directories(hts2 PUBLIC include)
 target_compile_options(hts2 PRIVATE -Wall -Wextra)
+
+add_executable(s2_tool tools/s2_tool.cpp)
+target_link_libraries(s2_tool PRIVATE hts2)
+target_compile_options(s2_tool PRIVATE -Wall -Wextra)
+target_compile_definitions(s2_tool PRIVATE HTS2_SOURCE_DIR="${CMAKE_SOURCE_DIR}")  # finds config/motors.conf
 
 find_package(Threads REQUIRED)
 enable_testing()
 add_executable(protocol_test tests/protocol_test.cpp)
 target_link_libraries(protocol_test PRIVATE hts2 Threads::Threads)
 target_compile_options(protocol_test PRIVATE -Wall -Wextra)
+target_compile_definitions(protocol_test PRIVATE HTS2_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME protocol_test COMMAND protocol_test)

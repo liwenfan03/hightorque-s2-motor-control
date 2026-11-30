@@ -14,6 +14,8 @@
 #include <thread>
 
 #include "hts2/adapter.hpp"
+#include "hts2/config.hpp"
+#include "hts2/motor.hpp"
 #include "hts2/protocol.hpp"
 
 using namespace hts2;
@@ -107,6 +109,50 @@ static void test_hardware_frames() {
   s = parse(0x30200, "0C01009A8AC54115B022BE846176B9F68E123E00", &ok);
   check_near("hw: temp ID2 temperature", s.temperature, 24.69268, 1e-4);
   check_near("hw: temp ID2 pos", s.position, -0.15887, 1e-5);
+
+  // s2_tool query-all, 2026-11-30, ID 1 (4530_02) at rest: every query code x data type.
+  s = parse(0x20100, "0B0100B2AD0000FEFFFFFF3DFFFFFF00", &ok);
+  check("hw: int32 0x0B parsed", ok && s.type == DataType::Int32 && s.mode == 0x01);
+  check_near("hw: int32 0x0B pos", s.position, 0.44466);
+  check_near("hw: int32 0x0B vel", s.velocity, -0.00002);
+  check_near("hw: int32 0x0B tqe", s.torque, -0.195);
+  s = parse(0x10100, "0B01005E11FEFFEEFF000000", &ok);
+  check("hw: int16 0x0B parsed", ok && s.type == DataType::Int16);
+  check_near("hw: int16 0x0B pos", s.position, 0.4446);
+  check_near("hw: int16 0x0B vel", s.velocity, -0.0005);
+  check_near("hw: int16 0x0B tqe", s.torque, -0.18);
+  // 0x0C int32: temperature is 4 bytes (vendor code), not 2 (PDF §1.4.1) or 1 (PDF §4.2)
+  s = parse(0x20100, "0C0100B1720000B2AD0000E2FFFFFF40FFFFFF00", &ok);
+  check("hw: int32 0x0C parsed", ok);
+  check_near("hw: int32 0x0C temp (4 B)", s.temperature, 29.361);
+  check_near("hw: int32 0x0C pos", s.position, 0.44466);
+  check_near("hw: int32 0x0C tqe", s.torque, -0.192);
+  // 0x0C int16: temperature is 2 bytes
+  s = parse(0x10100, "0C010025015E110000ECFF00", &ok);
+  check("hw: int16 0x0C parsed", ok);
+  check_near("hw: int16 0x0C temp (2 B)", s.temperature, 29.3);
+  check_near("hw: int16 0x0C pos", s.position, 0.4446);
+  check_near("hw: int16 0x0C tqe", s.torque, -0.2);
+  // 0x0E, all three types
+  s = parse(0x30100, "0E001AABE33E2A5749B7E2DF2EBE0000", &ok);
+  check("hw: float 0x0E parsed", ok && !s.mode && s.fault == 0);
+  check_near("hw: float 0x0E pos", s.position, 0.44466);
+  s = parse(0x20100, "0E00B2AD0000270000004AFFFFFF0000", &ok);
+  check_near("hw: int32 0x0E vel", s.velocity, 0.00039);
+  check_near("hw: int32 0x0E tqe", s.torque, -0.182);
+  s = parse(0x10100, "0E005E110100EDFF", &ok);
+  check_near("hw: int16 0x0E vel", s.velocity, 0.00025);
+  check_near("hw: int16 0x0E tqe", s.torque, -0.19);
+  // ID 2 (5036_02), negative position in int32 / int16
+  s = parse(0x20200, "0B0100ECC1FFFFF9FFFFFF7700000000", &ok);
+  check_near("hw: ID2 int32 pos", s.position, -0.15892);
+  check_near("hw: ID2 int32 tqe", s.torque, 0.119);
+  s = parse(0x10200, "0C01000501CBF900000B0000", &ok);
+  check_near("hw: ID2 int16 temp", s.temperature, 26.1);
+  check_near("hw: ID2 int16 pos", s.position, -0.1589);
+  // stop (01 0B) on a motor at rest: reply = 0x0B state, mode stop
+  s = parse(0x30100, "0B01001CABE33E3C88A1B8B24A3EBE00", &ok);
+  check("hw: stop reply", ok && s.mode == 0x01 && s.fault == 0);
 
   // The OLD-protocol query that made the motors spin, decoded with the new protocol:
   // ID 0x8001 = type 0 (undocumented), 1C = velocity mode, 04 = reply fw version,
@@ -381,12 +427,124 @@ static void test_adapter_pty() {
         got_lines == "can send 38001 000B bF|conf get clock.can_hz|can send 18002 0007 bF|");
 }
 
+// Identity guard: a Motor sends nothing but queries until verify_identity() matched the model.
+static void test_identity_guard() {
+  {
+    Adapter off{Adapter::Offline{}};
+    Motor m(off, 1);
+    m.set_expected_model("4530_02");
+    bool refused = false;
+    try {
+      m.stop(DataType::Float);
+    } catch (const std::runtime_error& e) {
+      refused = std::string(e.what()).find("refused") != std::string::npos;
+    }
+    check("guard: stop refused before verification (no I/O)", refused);
+    bool reached_io = false;
+    try {
+      m.query(DataType::Float);
+    } catch (const std::runtime_error& e) {
+      reached_io = std::string(e.what()).find("not open") != std::string::npos;
+    }
+    check("guard: query allowed before verification", reached_io);
+    refused = false;
+    try {
+      m.request(velocity(DataType::Float, 0.1));
+    } catch (const std::runtime_error& e) {
+      refused = std::string(e.what()).find("refused") != std::string::npos;
+    }
+    check("guard: velocity refused before verification", refused);
+  }
+
+  const int master = posix_openpt(O_RDWR | O_NOCTTY);
+  if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0) {
+    std::printf("SKIP guard pty test\n");
+    return;
+  }
+  const std::string slave = ptsname(master);
+  std::string got;
+  std::thread fake([&] {
+    std::string buf;
+    char c;
+    int lines = 0;
+    while (lines < 3 && ::read(master, &c, 1) == 1) {
+      if (c != '\n') {
+        buf += c;
+        continue;
+      }
+      got += buf + "|";
+      std::string reply = "ERR unknown\r\n";
+      if (buf.rfind("can send 18001 0007", 0) == 0) reply = "OK\r\nrcv 10100 0707343533305F3032000000 E b F r f-1\r\n";
+      if (buf.rfind("can send 38001 010B", 0) == 0) reply = "OK\r\nrcv 30100 0B01009B9CE33EEEF58438B23D2ABE00 E b F r f-1\r\n";
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (::write(master, reply.data(), reply.size()) < 0) break;
+      buf.clear();
+      lines++;
+    }
+  });
+  try {
+    Adapter a(slave);
+    Motor wrong(a, 1);
+    wrong.set_expected_model("5036_02");  // ID 1 is a 4530
+    std::string reported;
+    check("guard: wrong model not verified", !wrong.verify_identity(&reported) && reported == "4530_02");
+    bool refused = false;
+    try {
+      wrong.stop(DataType::Float);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    check("guard: stop refused after a mismatch", refused);
+    Motor right(a, 1);
+    right.set_expected_model("4530_02");
+    check("guard: right model verified", right.verify_identity());
+    auto r = right.stop(DataType::Float);
+    check("guard: stop sent after verification", r && r->matches && r->state.mode == 0x01);
+  } catch (const std::exception& e) {
+    std::printf("FAIL guard pty: %s\n", e.what());
+    g_failed++;
+  }
+  fake.join();
+  ::close(master);
+  check("guard: exactly these frames went out", got == "can send 18001 0007 bF|can send 18001 0007 bF|can send 38001 010B bF|");
+}
+
+static void test_config() {
+  const Config c = parse_config(
+      "# comment\n[motors]\n1 = 4530_02   # end joint\n2 = 5036_02\n[limits]\n1 = -170, 170\n2 = -90,90\n"
+      "[bus]\ntype = float\nbrs = 0\n");
+  check("config: models", c.models.size() == 2 && c.models.at(1) == "4530_02" && c.models.at(2) == "5036_02");
+  check("config: limits", c.limits_deg.at(1).first == -170 && c.limits_deg.at(2).second == 90);
+  check("config: bus", c.type == DataType::Float && !c.brs);
+  for (const char* bad : {"[motor]\n1 = x\n", "[motors]\n0 = x\n", "[limits]\n1 = 5, -5\n", "[bus]\ntype = double\n",
+                          "[bus]\nspeed = 1\n", "1 = x\n"}) {
+    bool threw = false;
+    try {
+      parse_config(bad);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    check((std::string("config: rejects ") + bad).c_str(), threw);
+  }
+  // The shipped config file parses.
+  try {
+    const Config f = load_config(HTS2_SOURCE_DIR "/config/motors.conf");
+    check("config: shipped file", f.models.at(1) == "4530_02" && f.models.at(2) == "5036_02" &&
+                                      f.limits_deg.at(1).second == 170 && f.limits_deg.at(2).first == -90);
+  } catch (const std::exception& e) {
+    std::printf("FAIL config file: %s\n", e.what());
+    g_failed++;
+  }
+}
+
 int main() {
   test_hardware_frames();
   test_pdf_examples();
   test_vendor_arrays();
   test_adapter_format();
   test_adapter_pty();
+  test_identity_guard();
+  test_config();
   std::printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed ? 1 : 0;
 }
