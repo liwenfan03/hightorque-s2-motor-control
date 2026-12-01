@@ -3,3 +3,4 @@ build/
 *.csv
 trace*.txt
 .DS_Store
+logs/
