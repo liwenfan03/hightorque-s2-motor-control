@@ -43,6 +43,13 @@
 //                     shows whether the motor has a command watchdog
 //        --log FILE (CSV of every reply)  --no-rt (real-time thread is on by default)
 //
+//   s2_tool control --mode position|velocity|torque|impedance --id 1[,2] [--profile hold|step|sine|square]
+//                   [--amp A] [--freq F] [--center DEG] [--duration S] [mode parameters] [--log FILE]
+//        MOVES THE MOTORS.  Phase 5 controls (include/hts2/control.hpp) on the 1 kHz pipelined loop.
+//        Defaults from config/control.conf (--control-config FILE); command line first.  Angles from the
+//        stored zero; amp: deg (position / impedance), deg/s (velocity), Nm (torque); --center defaults to
+//        where the joint is.  Prints the motion report, the control error and the link report.
+//
 //   s2_tool test list | all | <name> [--id 1,2] [--out DIR]
 //        MOVES THE MOTORS.  Fixed hardware tests with a PASS / WARN / FAIL verdict (tools/test_suite.hpp);
 //        results (CSV, reports, summary.txt) in logs/test_<date>_<time>/ unless --out.
@@ -83,6 +90,7 @@
 #include "test_suite.hpp"
 #include "hts2/adapter.hpp"
 #include "hts2/config.hpp"
+#include "hts2/control.hpp"
 #include "hts2/motor.hpp"
 #include "hts2/protocol.hpp"
 #include "hts2/runner.hpp"
@@ -107,7 +115,10 @@ const std::vector<std::string> kKnownOptions = {"port", "config", "type", "brs",
                                                 "zero-file", "tol-deg", "settle", "timeout", "corr-rate",
                                                 "corr-max-deg", "force",
                                                 // test
-                                                "out"};
+                                                "out",
+                                                // control
+                                                "mode", "profile", "amp", "center", "ramp", "vel-max", "damping",
+                                                "gain-ramp", "limit-zone", "safe-vel", "max-start-deg", "control-config"};
 
 void usage() {
   std::cerr << "usage: s2_tool list|status|adapter|scan|version|query|query-all|stop|brake [options]\n"
@@ -733,6 +744,9 @@ int cmd_case(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   }
   std::cout << format_link_report(r);
   if (!opt.log_path.empty()) std::cout << "log: " << opt.log_path << "\n";
+  std::printf("RESULT: %s after %.2f of %.1f s%s%s   (link: %s)\n", r.stop == RunReport::Stop::Done ? "completed" : "STOPPED EARLY",
+              r.seconds, opt.duration, r.stop == RunReport::Stop::Done ? "" : " - ",
+              r.stop == RunReport::Stop::Done ? "" : stop_name(r.stop), r.link_grade());
   const bool ok = r.stop == RunReport::Stop::Done && std::string(r.link_grade()) == "PASS";
   return ok ? 0 : 1;
 }
@@ -762,6 +776,177 @@ bool verify_all(std::vector<std::unique_ptr<Motor>>& ms) {
     }
   }
   return true;
+}
+
+// ---- control (phase 5) -----------------------------------------------------------------------------
+int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
+  if (c.dry) throw std::runtime_error("control has no --dry-run");
+  const auto mode = parse_control_mode(a.str("mode", ""));
+  if (!mode) throw std::runtime_error("--mode position | velocity | torque | impedance");
+  const std::string mname = to_string(*mode);
+  const size_t n = ids.size();
+  const std::vector<std::string> keys = {"rate", "duration", "profile", "amp", "freq", "center", "ramp", "safe-vel",
+                                         "max-start-deg", "brake", "kp", "kd", "ff-tqe", "vel-max", "acc", "lead-ms",
+                                         "max-tqe", "damping", "gain-ramp", "limit-zone"};
+  const ControlConfig file =
+      ControlConfig::load(a.str("control-config", std::string(HTS2_SOURCE_DIR) + "/config/control.conf"), keys);
+  const std::map<std::string, std::string> builtin = {
+      {"rate", "1000"}, {"duration", "10"}, {"profile", "hold"}, {"amp", "0"}, {"freq", "0.5"}, {"ramp", "1"},
+      {"safe-vel", "180"}, {"max-start-deg", "10"}, {"brake", "0.5"}, {"kp", "10"}, {"kd", "0.5"}, {"ff-tqe", "0"},
+      {"vel-max", "90"}, {"acc", "360"}, {"lead-ms", "0.5"}, {"max-tqe", "0.3"}, {"damping", "0"}, {"gain-ramp", "1"},
+      {"limit-zone", "10"}};
+  // Per motor value: command line (one value or one per ID) > file > built-in.
+  auto text = [&](const std::string& key, size_t i) -> std::string {
+    if (a.has(key)) {
+      std::vector<std::string> parts;
+      std::stringstream ss(a.str(key));
+      for (std::string p; std::getline(ss, p, ',');) parts.push_back(p);
+      if (parts.size() == 1) return parts[0];
+      if (parts.size() != n) throw std::runtime_error("--" + key + ": give one value or one per --id entry");
+      return parts[i];
+    }
+    if (const auto v = file.get(key, mname, i < n ? ids[i] : 0)) return *v;
+    return builtin.at(key);
+  };
+  auto num = [&](const std::string& key, size_t i) {
+    const std::string t = text(key, i);
+    char* end = nullptr;
+    const double v = std::strtod(t.c_str(), &end);
+    if (end == t.c_str() || *end != '\0' || !std::isfinite(v)) throw std::runtime_error(key + ": not a number: '" + t + "'");
+    return v;
+  };
+  auto in = [&](const std::string& key, double v, double lo, double hi) {
+    if (v < lo || v > hi) {
+      throw std::runtime_error(key + " = " + std::to_string(v) + " outside " + std::to_string(lo) + " .. " + std::to_string(hi));
+    }
+  };
+  // Global values: first motor (sections [mode] / [common] / [x.<first id>]).
+  ControlSpec spec;
+  spec.mode = *mode;
+  spec.type = c.type;
+  spec.rate = num("rate", 0);
+  spec.duration = num("duration", 0);
+  spec.safe_vel_dps = num("safe-vel", 0);
+  spec.max_start_deg = num("max-start-deg", 0);
+  spec.brake_s = num("brake", 0);
+  spec.stagger_us = c.cfg.stagger_us;
+  spec.log_path = a.str("log");
+  cli::prepare_log(spec.log_path);
+  spec.stop_flag = &cli::g_stop;
+  in("rate", spec.rate, 10, 1000);
+  in("duration", spec.duration, 0.1, 3600);
+  in("safe-vel", spec.safe_vel_dps, 1, 360);
+  in("max-start-deg", spec.max_start_deg, 0.5, 30);
+  in("brake", spec.brake_s, 0, 2);
+  const std::string profile = text("profile", 0);
+  if (profile != "hold" && profile != "step" && profile != "sine" && profile != "square") {
+    throw std::runtime_error("profile must be hold | step | sine | square");
+  }
+  const bool pos_like = *mode == ControlMode::Position || *mode == ControlMode::Impedance;
+  std::vector<double> amp(n), freq(n), ramp(n);
+  std::vector<std::optional<double>> center(n);
+  for (size_t i = 0; i < n; i++) {
+    MotorControlParams p;
+    p.kp = num("kp", i);
+    p.kd = num("kd", i);
+    p.ff_tqe = num("ff-tqe", i);
+    p.vel_max_dps = num("vel-max", i);
+    p.acc_dps2 = num("acc", i);
+    p.lead_ms = num("lead-ms", i);
+    p.max_tqe = num("max-tqe", i);
+    p.damping = num("damping", i);
+    p.gain_ramp_s = num("gain-ramp", i);
+    p.limit_zone_deg = num("limit-zone", i);
+    in("kp", p.kp, 0, 50);
+    in("kd", p.kd, 0, 2);
+    in("ff-tqe", p.ff_tqe, 0, 0.3);
+    in("vel-max", p.vel_max_dps, 1, 180);
+    in("acc", p.acc_dps2, 1, 1800);
+    in("lead-ms", p.lead_ms, 0, 5);
+    in("max-tqe", p.max_tqe, 0, 1.0);
+    in("damping", p.damping, 0, 2);
+    in("gain-ramp", p.gain_ramp_s, 0, 10);
+    in("limit-zone", p.limit_zone_deg, 0, 45);
+    spec.motors.push_back(p);
+    amp[i] = num("amp", i);
+    freq[i] = num("freq", i);
+    ramp[i] = num("ramp", i);
+    in("freq", freq[i], 0.01, 2);
+    in("ramp", ramp[i], 0, 30);
+    if (pos_like) in("amp", std::fabs(amp[i]), 0, 90);
+    if (*mode == ControlMode::Velocity) in("amp (deg/s)", std::fabs(amp[i]), 0, 90);
+    if (*mode == ControlMode::Torque) in("amp (Nm)", std::fabs(amp[i]), 0, 1.0);
+    if (a.has("center") || file.get("center", mname, ids[i])) center[i] = num("center", i);
+  }
+
+  auto ms = make_motors(c, ids);
+  if (!verify_all(ms)) return 1;
+  std::vector<Motor*> motors;
+  for (auto& m : ms) motors.push_back(m.get());
+  // --center defaults to where the joint is now (angle from the stored zero).
+  for (size_t i = 0; i < n; i++) {
+    if (center[i] || !pos_like) continue;
+    const auto z = load_zero(zero_path(a), motors[i]->id());
+    const auto q = motors[i]->query(c.type, Query::State);
+    if (!z || !q || !q->state.position) continue;  // run_control refuses with the reason
+    center[i] = 360 * wrap_turns(*q->state.position - z->position);
+  }
+
+  // Profile: shape s(t) and its derivative; hold = 0 for position / impedance (stay at the center), 1 otherwise.
+  auto shape = [profile, pos_like, freq, ramp](size_t i, double t, double* ds) {
+    const double w = 2 * M_PI * freq[i];
+    *ds = 0;
+    if (profile == "hold") return pos_like ? 0.0 : 1.0;
+    if (profile == "step") return t < 0.5 ? 0.0 : 1.0;
+    if (profile == "square") return std::sin(w * t) >= 0 ? 1.0 : -1.0;
+    const double r = ramp[i] > 0 && t < ramp[i] ? t / ramp[i] : 1.0, dr = ramp[i] > 0 && t < ramp[i] ? 1 / ramp[i] : 0.0;
+    *ds = dr * std::sin(w * t) + r * w * std::cos(w * t);
+    return r * std::sin(w * t);
+  };
+  const ControlMode m = *mode;
+  SetpointFn sp = [m, amp, center, shape](size_t i, double t) {
+    double ds = 0;
+    const double s = shape(i, t, &ds);
+    Setpoint out;
+    if (m == ControlMode::Velocity) {
+      out.vel_dps = amp[i] * s;
+    } else if (m == ControlMode::Torque) {
+      out.tqe_nm = amp[i] * s;
+    } else {
+      out.pos_deg = center[i].value_or(0) + amp[i] * s;
+      out.vel_dps = amp[i] * ds;
+    }
+    return out;
+  };
+
+  std::printf("control %s, profile %s, %.0f Hz, %.1f s\n", mname.c_str(), profile.c_str(), spec.rate, spec.duration);
+  for (size_t i = 0; i < n; i++) {
+    const auto& p = spec.motors[i];
+    std::printf("  ID %d: amp %g %s, freq %g Hz", ids[i], amp[i], pos_like ? "deg" : m == ControlMode::Velocity ? "deg/s" : "Nm",
+                freq[i]);
+    if (pos_like) std::printf(", center %+.2f deg", center[i].value_or(NAN));
+    if (pos_like) std::printf(", kp %g, kd %g, ff %g Nm", p.kp, p.kd, p.ff_tqe);
+    if (m == ControlMode::Position) std::printf(", vel-max %g deg/s, acc %g deg/s^2, lead %g ms", p.vel_max_dps, p.acc_dps2, p.lead_ms);
+    if (m == ControlMode::Velocity) std::printf(", acc %g deg/s^2", p.acc_dps2);
+    if (m == ControlMode::Torque) std::printf(", max-tqe %g Nm, damping %g, limit-zone %g deg", p.max_tqe, p.damping, p.limit_zone_deg);
+    if (m == ControlMode::Impedance) std::printf(", gain-ramp %g s", p.gain_ramp_s);
+    std::printf("\n");
+  }
+  std::printf("  safe-vel %g deg/s, max-start %g deg, config %s\n", spec.safe_vel_dps, spec.max_start_deg, file.path.c_str());
+
+  cli::install_ctrl_c();
+  if (!a.has("no-rt")) cli::make_realtime(spec.rate);
+  const ControlReport R = run_control(*c.bus, motors, c.cfg, zero_path(a), spec, sp);
+  if (!R.refused.empty()) {
+    std::printf("REFUSED (nothing was moved): %s\n", R.refused.c_str());
+    return 1;
+  }
+  std::cout << format_motion_report(*R.run) << format_control_report(spec, motors, R) << format_link_report(*R.run);
+  if (!spec.log_path.empty()) std::cout << "log: " << spec.log_path << "\n";
+  const bool done = R.run->stop == RunReport::Stop::Done;
+  std::printf("RESULT: %s after %.2f of %.1f s%s%s   (link: %s)\n", done ? "completed" : "STOPPED EARLY", R.run->seconds,
+              spec.duration, done ? "" : " - ", done ? "" : stop_name(R.run->stop), R.run->link_grade());
+  return done && std::string(R.run->link_grade()) == "PASS" ? 0 : 1;
 }
 
 int cmd_set_zero(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
@@ -928,7 +1113,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     const std::vector<std::string> known_cmds = {"status", "adapter", "scan", "version", "query", "query-all", "stop", "brake", "case",
-                                                "set-zero", "zero", "go-zero", "test"};
+                                                "set-zero", "zero", "go-zero", "test", "control"};
     bool known = false;
     for (const auto& k : known_cmds) known = known || k == cmd;
     if (!known) {
@@ -986,6 +1171,7 @@ int main(int argc, char** argv) {
     if (cmd == "set-zero") return cmd_set_zero(c, a, ids);
     if (cmd == "zero") return cmd_zero(c, a, ids);
     if (cmd == "go-zero") return cmd_go_zero(c, a, ids);
+    if (cmd == "control") return cmd_control(c, a, ids);
     if (cmd == "test") {
       if (c.dry) throw std::runtime_error("test has no --dry-run");
       suite::Env env;

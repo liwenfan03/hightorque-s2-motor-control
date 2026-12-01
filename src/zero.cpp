@@ -256,10 +256,7 @@ GoZeroResult go_to_zero(Adapter& bus, const std::vector<Motor*>& motors, const C
                   "zero was set on a '" + rec->model + "', this motor is a '" + m.expected_model() + "'");
     }
     g.zero = *rec;
-    if (opt.check_limits) {
-      lims[i] = joint_limits(cfg, m.id());
-      if (!lims[i]) return fail(i, GoZeroResult::Status::NoLimits, "no [limits] entry");
-    }
+    if (opt.check_limits) lims[i] = joint_limits(cfg, m.id());  // no [limits] entry: no limit checks for this joint
     auto r = m.query(opt.type, Query::State);
     if (!r || !r->matches || !r->state.position) return fail(i, GoZeroResult::Status::NoReply, "no state reply");
     g.start = *r->state.position;

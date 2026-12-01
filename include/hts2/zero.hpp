@@ -132,7 +132,7 @@ struct GoZeroResult {
 const char* to_string(GoZeroResult::Status s);
 
 // Blocking.  Checks first (nothing is sent but queries): every motor verified, zero stored for its ID with
-// the same model, limits configured (unless !check_limits), motor inside its limits.  Then the move.
+// the same model, motor inside its limits (if config [limits] has an entry and check_limits).  Then the move.
 GoZeroResult go_to_zero(Adapter& bus, const std::vector<Motor*>& motors, const Config& cfg,
                         const std::string& zero_path, const GoZeroOptions& opt);
 

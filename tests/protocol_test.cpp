@@ -16,6 +16,7 @@
 
 #include "hts2/adapter.hpp"
 #include "hts2/config.hpp"
+#include "hts2/control.hpp"
 #include "hts2/motor.hpp"
 #include "hts2/pairing.hpp"
 #include "hts2/protocol.hpp"
@@ -558,7 +559,7 @@ static void test_config() {
   try {
     const Config f = load_config(HTS2_SOURCE_DIR "/config/motors.conf");
     check("config: shipped file", f.models.at(1) == "4530_02" && f.models.at(2) == "5036_02" &&
-                                      f.limits_deg.at(1).second == 170 && f.limits_deg.at(2).first == -90 &&
+                                      f.limits_deg.empty() &&  // removed 2026-12-01 (user request)
                                       f.brs && f.nominal_sp && *f.nominal_sp == 0.80);
   } catch (const std::exception& e) {
     std::printf("FAIL config file: %s\n", e.what());
@@ -758,6 +759,96 @@ static void test_pairing() {
   }
 }
 
+// ---- phase 5 control helpers (control.hpp) ---------------------------------------------------------
+static void test_control_helpers() {
+  const double dt = 0.001;
+  {
+    // 20 deg step, vel-max 0.25 r/s, acc 1 r/s^2: no overshoot, speed within the limit, time ~ theory.
+    SetpointShaper sh(0.0, 0.25, 1.0);
+    const double target = 20.0 / 360;
+    double vmax = 0, over = 0;
+    int t_arrive = -1;
+    for (int k = 0; k < 3000; k++) {
+      sh.step(target, 0, dt);
+      vmax = std::max(vmax, std::fabs(sh.v()));
+      over = std::max(over, sh.p() - target);
+      if (t_arrive < 0 && sh.p() == target && sh.v() == 0) t_arrive = k + 1;
+    }
+    // trapezoid: accel 0.25 s (0.03125 r), cruise (0.05556 - 0.0625 < 0 -> triangle): T = 2 sqrt(d / a) = 0.471 s
+    const double T = 2 * std::sqrt(target / 1.0);
+    check("shaper: step reaches the target exactly", sh.p() == target && sh.v() == 0);
+    check("shaper: step does not overshoot", over <= 1e-9);
+    check("shaper: step speed <= vel-max", vmax <= 0.25 + 1e-12);
+    check("shaper: step time ~ theory (triangle 0.471 s)", t_arrive > 0 && std::fabs(t_arrive * dt - T) < 0.01);
+  }
+  {
+    // Sine inside the limits (amp 15 deg, 0.5 Hz: peak 0.13 r/s, 0.41 r/s^2) is followed without lag.
+    SetpointShaper sh(0.0, 0.25, 1.0);
+    const double A = 15.0 / 360, w = 2 * M_PI * 0.5;
+    double emax = 0;
+    for (int k = 1; k <= 6000; k++) {
+      const double t = k * dt;
+      const double ramp = std::min(1.0, t / 2.0), dramp = t < 2.0 ? 0.5 : 0.0;
+      sh.step(ramp * A * std::sin(w * t), A * (dramp * std::sin(w * t) + ramp * w * std::cos(w * t)), dt);
+      if (t > 2.5) emax = std::max(emax, std::fabs(sh.p() - ramp * A * std::sin(w * t)));
+    }
+    check("shaper: sine within limits followed (< 0.05 deg)", emax * 360 < 0.05);
+  }
+  {
+    // A target faster than vel-max is speed limited.
+    SetpointShaper sh(0.0, 0.1, 1.0);
+    double vmax = 0;
+    for (int k = 1; k <= 2000; k++) {
+      sh.step(0.5 * k * dt, 0.5, dt);
+      vmax = std::max(vmax, std::fabs(sh.v()));
+    }
+    check("shaper: fast target limited to vel-max", vmax <= 0.1 + 1e-12);
+  }
+  {
+    // Velocity mode braking before a limit: ramping from rest toward 0.25 r/s (acc 1), limit 30 deg away:
+    // the joint stops at the limit, not past it.
+    double p = 0, v = 0;
+    const double limit = 30.0 / 360, acc = 1.0;
+    double pmax = 0;
+    for (int k = 0; k < 3000; k++) {
+      double vc = std::min(0.25, limit_speed(limit - p, acc, dt));
+      v += std::clamp(vc - v, -acc * dt, acc * dt);
+      p += v * dt;
+      pmax = std::max(pmax, p);
+    }
+    check("limit_speed: velocity stops before the limit", pmax <= limit + 1e-6 && std::fabs(v) < 1e-3);
+    check("limit_speed: 0 at the limit", limit_speed(0, 1, dt) == 0 && limit_speed(-0.01, 1, dt) == 0);
+  }
+  check("outward_scale: 1 far, 0.5 mid zone, 0 at / past the limit",
+        outward_scale(20, 10) == 1 && std::fabs(outward_scale(5, 10) - 0.5) < 1e-12 && outward_scale(0, 10) == 0 &&
+            outward_scale(-3, 10) == 0);
+  {
+    const std::vector<std::string> keys = {"kp", "kd", "rate"};
+    const ControlConfig c = ControlConfig::parse(
+        "[common]\nrate = 1000\nkp = 1\n[common.2]\nkp = 2\n[position]\nkp = 3\n[position.2]\nkp = 4  # comment\n",
+        "test", keys);
+    check("control.conf: [mode.id] first", c.get("kp", "position", 2) == std::optional<std::string>("4"));
+    check("control.conf: [mode] before [common.id]", c.get("kp", "position", 1) == std::optional<std::string>("3"));
+    check("control.conf: [common.id] before [common]", c.get("kp", "torque", 2) == std::optional<std::string>("2"));
+    check("control.conf: [common]", c.get("kp", "torque", 1) == std::optional<std::string>("1"));
+    check("control.conf: missing key", !c.get("kd", "position", 1));
+    bool threw = false;
+    try {
+      ControlConfig::parse("[position]\nkpp = 3\n", "test", keys);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    check("control.conf: unknown key rejected", threw);
+    threw = false;
+    try {
+      ControlConfig::parse("[positon]\nkp = 3\n", "test", keys);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    check("control.conf: unknown section rejected", threw);
+  }
+}
+
 int main() {
   test_hardware_frames();
   test_pdf_examples();
@@ -768,6 +859,7 @@ int main() {
   test_config();
   test_zero();
   test_pairing();
+  test_control_helpers();
   std::printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed ? 1 : 0;
 }

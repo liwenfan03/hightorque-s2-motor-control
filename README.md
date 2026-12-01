@@ -13,7 +13,7 @@
 | 2 | 只读工具 `s2_tool`：scan / version / query / query-all，stop / brake（带身份检查） | ✅ 硬件验证通过（2026-11-30）：两个电机都找到，身份 OK，所有回复格式和代码一致，stop 正常；0x0F 不支持 |
 | 3 | 采样点和带宽测试（`bus_test`，只发查询帧） | ✅ 2026-11-30：20 组采样点全部 0 丢包 → 默认 80.0% / 76.5% + BRS（启动时写 RAM）；**1 kHz 流水线 60 s 两个电机 0 丢包**，延迟 p50 1.1 / 1.8 ms |
 | 4 | 逐个测厂家的 case：`s2_tool case`（1 kHz 流水线，每个 tick 都做安全检查，结束时先 brake 再 stop，并打印运动报告和通信报告） | ✅ 2026-12-01：**所有 case 都在两个电机上一起跑通**（结果见 [docs/protocol_notes.md](docs/protocol_notes.md)）。换成 mjbots fdcanusb 后，**两个电机 × MIT float 1 kHz 30 s：0 丢包**，延迟 p50 0.65 / 0.62 ms，age 1 = 100%（见下面的 adapter 一节）。set-zero / go-zero 还没在硬件上测 |
-| 5 | 控制循环和 1 kHz 流水线（position / velocity / torque / impedance），零点，限位 | — |
+| 5 | 控制循环和 1 kHz 流水线（position / velocity / torque / impedance），零点，限位 | 进行中（2026-12-01）：`s2_tool control` 和 `run_control()` 已写好，离线测试通过，等待硬件验证 |
 | 6 | 一拖多、周期返回 | — |
 
 ## adapter
@@ -32,10 +32,10 @@
 
 ## 电机
 
-| ID | 型号（电机自己报的） | 外壳型号 | 减速比 | 关节 | 限位 |
+| ID | 型号（电机自己报的） | 外壳型号 | 减速比 | 关节 | 限位（2026-12-01 起暂时去掉） |
 |---|---|---|---|---|---|
-| 1 | 4530_02 | HTDW-4530-02-DNE | 30 | 末端关节（原来的 4438） | ±170° |
-| 2 | 5036_02 | HTDW-5036-02-DNE | 36 | 皮带关节 1:1（原来的 5047） | ±90° |
+| 1 | 4530_02 | HTDW-4530-02-DNE | 30 | 末端关节（原来的 4438） | 原为 ±170° |
+| 2 | 5036_02 | HTDW-5036-02-DNE | 36 | 皮带关节 1:1（原来的 5047） | 原为 ±90° |
 
 两个都是固件 0.6.0、硬件 1.0.0；输入端和输出端编码器都是 14 bit。
 
@@ -88,6 +88,31 @@ cmake --build build -j
 目标位置都相对起始位置（新电机还没设零点）。每个 tick 都检查安全：离起点 `--max-travel-deg 30`、速度 `--max-vel 0.3`、fault、`--max-stale 20` 个 tick 没收到回复，任何一个电机触发，所有电机一起停。
 参数有硬上限（`tools/s2_tool.cpp` 里的 `kCap...`），超过直接拒绝。最后打印运动报告和通信报告（丢包率、延迟、age）。
 
+## s2_tool control：四种控制（第 5 阶段）
+
+```
+./build/s2_tool control --mode position  --id 1,2 --profile sine --amp 15 --freq 0.5 --duration 10
+./build/s2_tool control --mode velocity  --id 1,2 --profile sine --amp 30 --freq 0.25 --duration 8
+./build/s2_tool control --mode torque    --id 1,2 --profile square --amp 0.12,0.22 --freq 1 --damping 1 --duration 4
+./build/s2_tool control --mode impedance --id 1,2 --profile hold --kp 10 --kd 0.5 --duration 10
+```
+
+| 控制 | 电机模式 | 主机端 |
+|---|---|---|
+| position | MIT 0x21 | 按 vel-max / acc 整形出参考位置和参考速度（速度前馈），加摩擦前馈，参考提前 0.5 ms |
+| velocity | 0x1E | 主机端加速度斜坡；在限位前 1° 刹停 |
+| torque | 0x1B | 限幅 max-tqe，可选阻尼 damping，在限位前 limit-zone 度内逐渐取消朝外的力矩 |
+| impedance | MIT 0x21 | kp / kd 围绕参考点，在 gain-ramp 秒内从 0 加到设定值；MIT 帧没有力矩上限，输出力矩 = kp × 误差 |
+
+- 角度都是相对存好的零位（度），速度 deg/s，力矩 Nm；kp 单位 Nm/圈，kd 单位 Nm·s/圈。
+- 轨迹：`hold`（position / impedance 保持在 center；velocity / torque 保持 amp 不变）、`step`（0.5 s 时跳变 amp）、`sine`（振幅在 ramp 秒内逐渐加上）、`square`。
+- `--center` 默认取关节当前的位置。position / impedance 的第一个参考点离关节超过 `max-start-deg`（10°）就拒绝启动。
+- 默认参数在 `config/control.conf`。查找顺序：命令行 > `[mode.id]` > `[mode]` > `[common.id]` > `[common]` > 内置默认值；命令行里给一个值表示所有电机都用它，给逗号分隔的多个值表示按 `--id` 的顺序分别使用。
+- 必须先存过零位。**关节限位目前已经去掉**（2026-12-01，按用户要求，以后写 controller 时再加回来）：`config/motors.conf` 的 `[limits]` 没有条目时，不截取目标值，不在限位前刹车，也不减小朝外的力矩。如果某个 ID 配置了限位：启动时关节在限位外就拒绝，运行中超出限位 3° 立即停止。
+- 一直保留的保护：超速（`safe-vel`，现在是 360 deg/s，也是允许的最大值）、fault、长时间没有回复、adapter 报错，都会触发 brake → stop，Ctrl-C 也一样。
+- 输出：运动报告 + 控制误差（position / impedance 是位置跟踪误差，velocity 是速度误差，torque 是力矩误差）+ 通信报告。
+- 库接口 `run_control()`（`include/hts2/control.hpp`）：每一拍调用一次 setpoint 函数，以后整合 9-DOF 时直接接自己的轨迹。
+
 ## s2_tool test：固定测试，输出 PASS / WARN / FAIL
 
 ```
@@ -111,7 +136,7 @@ cmake --build build -j
 逻辑和旧项目一样（`include/hts2/zero.hpp`）：
 - 零点文件是 `~/.hightorque_s2/zero_positions.txt`。旧电机用的是 `~/.hightorque/`，因为两边 ID 都是 1 和 2，所以必须分开。每条记录**还存了型号**，型号对不上 go-zero 就拒绝。
 - 角度 = `wrap(raw − zero)`，折算到 ±180°。读数多出整圈（比如断电后多圈计数丢了）也不影响。
-- 限位取 `config/motors.conf` 的 `[limits]`（ID 1 ±170°，ID 2 ±90°），必须严格在 ±180° 以内。电机在限位外时拒绝运动，运动中离开限位立刻停。`--force` 可以跳过限位检查。
+- 限位取 `config/motors.conf` 的 `[limits]`，必须严格在 ±180° 以内。电机在限位外时拒绝运动，运动中离开限位立刻停。`--force` 可以跳过限位检查。**目前 `[limits]` 没有条目**（2026-12-01 起暂时去掉，原来是 ID 1 ±170°、ID 2 ±90°），所以 go-zero 不做限位检查，总是走最短的那条路回零（转过 ±180° 的关节会从另一侧绕回去）。
 - 回零用一条最小加加速度（min-jerk）轨迹，所有电机同时出发、同时到达。默认 `--vel 0.2 --acc 0.5`。到位后有一个慢积分补偿静摩擦造成的误差（`--corr-rate 0.5 --corr-max-deg 10.8`），误差在 `--tol-deg 0.72` 以内并停稳 `--settle 0.3` 秒才算到达。
 - 每个 tick 发 0x20（位置 + 速度 + 加速度）帧，以 1 kHz 流水线运行，安全检查和通信报告和 `case` 一样。
 
