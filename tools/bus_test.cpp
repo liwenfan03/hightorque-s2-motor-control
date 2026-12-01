@@ -6,7 +6,7 @@
 //            set the nearest achievable nominal / data sample points (RAM only), test, restore
 //   bus_test ... --late-log
 //            also list every late cycle (time, motor, gap to the previous one) to find periodic stalls
-//   bus_test --pipeline --rate 1000 [--stale-ms 20] ...
+//   bus_test --pipeline --rate 1000 [--stagger-us 0] ...
 //            pipelined: send every 1 / rate without waiting for replies (how a 1 kHz loop must run);
 //            reports exact loss, latency and reply age in ticks per motor
 //   bus_test --sweep [--duration 10]
@@ -36,6 +36,7 @@
 #include "hts2/adapter.hpp"
 #include "hts2/config.hpp"
 #include "hts2/motor.hpp"
+#include "hts2/pairing.hpp"
 #include "hts2/protocol.hpp"
 
 #ifndef HTS2_SOURCE_DIR
@@ -49,7 +50,7 @@ namespace {
 
 const std::vector<std::string> kKnown = {"id", "duration", "rate", "brs", "rt", "sp", "sweep", "timeout-ms",
                                          "port", "config", "type", "debug", "late-log",
-                                         "pipeline", "stale-ms"};
+                                         "pipeline", "stagger-us"};
 
 struct PerMotor {
   uint64_t sent = 0, received = 0, missed = 0;
@@ -224,10 +225,9 @@ void print_row(const RunResult& r, const std::vector<int>& ids) {
 }
 
 // ---- pipelined mode: send at a fixed interval, never wait for replies ----------------------------
-// Every tick (1 / rate) one 00 0B query per motor goes out in one write.  Replies are paired with the
-// oldest open request of that motor (the motor answers in order; there is no sequence number).
-// A request still open --stale-ms after a later reply arrived is counted as lost and dropped, so one
-// lost reply does not shift every later pairing ("realigned").
+// Every tick (1 / rate) one 00 0B query per motor goes out in one write (--stagger-us: one write per
+// motor, motor i at tick + i * stagger).  Replies are paired with requests after the run (pairing.hpp:
+// in order, skipping requests whose reply was lost).
 struct PipeResult {
   double rate = 0;
   uint64_t cycles = 0;
@@ -237,15 +237,16 @@ struct PipeResult {
   std::map<int, PerMotor> motors;
   std::map<int, std::vector<double>> latency_us;
   std::map<int, std::map<int, uint64_t>> age;  // reply age in ticks (1 = arrived before the next tick)
-  std::map<int, uint64_t> realigned, unexpected;
-  size_t max_open = 0;
+  std::map<int, uint64_t> lost, unexpected;
+  // Reply gaps > 5 ms per motor: (time of the last reply before the gap, s since start; gap, ms).
+  std::map<int, std::vector<std::pair<double, double>>> gaps;
   std::string status_after;
   CanStatus after;
   uint64_t adapter_errors = 0;
 
   uint64_t total_lost() const {
     uint64_t s = 0;
-    for (const auto& [id, m] : motors) s += m.lost() > 0 ? static_cast<uint64_t>(m.lost()) : 0;
+    for (const auto& [id, n] : lost) s += n;
     return s;
   }
   const char* grade() const {
@@ -256,7 +257,7 @@ struct PipeResult {
 };
 
 PipeResult run_pipelined(Adapter& bus, const std::vector<int>& ids, DataType type, double rate, double duration,
-                         double stale_ms) {
+                         double stagger_us) {
   PipeResult r;
   r.rate = rate;
   std::string line;
@@ -271,42 +272,29 @@ PipeResult run_pipelined(Adapter& bus, const std::vector<int>& ids, DataType typ
     f.data = query(type, Query::State).data;
     frames.push_back(f);
   }
-  std::map<int, uint64_t> sent0, recv0;
-  for (int id : ids) {
-    sent0[id] = bus.requests_sent(static_cast<uint8_t>(id));
-    recv0[id] = bus.replies_received(static_cast<uint8_t>(id));
-  }
   const uint64_t err0 = bus.adapter_errors();
 
-  struct Open {
-    uint64_t tick;
-    Clock::time_point sent;
-  };
-  std::map<int, std::deque<Open>> open;
-  const auto stale = std::chrono::microseconds(static_cast<long long>(stale_ms * 1000));
-  uint64_t tick = 0;
+  std::map<int, std::vector<double>> sent_us, rx_us;  // timeline for the pairing after the run
+  std::map<int, Clock::time_point> last_rx;
+  Clock::time_point t0 = Clock::now();
+  auto us = [&](Clock::time_point t) { return std::chrono::duration<double, std::micro>(t - t0).count(); };
   auto process = [&](std::vector<CanFrame>& rx) {
     for (const auto& f : rx) {
       const int id = decode_id(f.id).sender;
-      auto it = open.find(id);
-      if (it == open.end()) continue;  // not one of ours
-      auto& q = it->second;
-      while (q.size() > 1 && f.rx_time - q.front().sent > stale) {
-        q.pop_front();
-        r.realigned[id]++;
-      }
-      if (q.empty()) {
-        r.unexpected[id]++;
-        continue;
-      }
-      r.latency_us[id].push_back(std::chrono::duration<double, std::micro>(f.rx_time - q.front().sent).count());
-      const uint64_t a = tick - q.front().tick + 1;  // 1 = before the next tick was sent
-      r.age[id][static_cast<int>(std::min<uint64_t>(a, 9))]++;
-      q.pop_front();
+      auto it = rx_us.find(id);
+      if (it == rx_us.end()) continue;  // not one of ours
+      it->second.push_back(us(f.rx_time));
+      const auto lr = last_rx.count(id) ? last_rx[id] : t0;
+      const double gap_ms = std::chrono::duration<double, std::milli>(f.rx_time - lr).count();
+      if (gap_ms > 5) r.gaps[id].push_back({std::chrono::duration<double>(lr - t0).count(), gap_ms});
+      last_rx[id] = f.rx_time;
     }
     rx.clear();
   };
-  for (int id : ids) open[id];
+  for (int id : ids) {
+    sent_us[id];
+    rx_us[id];
+  }
 
   const auto period = std::chrono::nanoseconds(static_cast<long long>(1e9 / rate));
   const auto start = Clock::now() + std::chrono::milliseconds(2);
@@ -325,10 +313,22 @@ PipeResult run_pipelined(Adapter& bus, const std::vector<int>& ids, DataType typ
     const double delay_us = std::chrono::duration<double, std::micro>(now - due).count();
     r.max_send_delay_us = std::max(r.max_send_delay_us, delay_us);
     if (delay_us > 0.25 * 1e6 / rate) r.late_sends++;
-    tick = k + 1;
-    bus.write_frames(frames);
-    for (int id : ids) open[id].push_back({k + 1, now});
-    for (int id : ids) r.max_open = std::max(r.max_open, open[id].size());
+    if (stagger_us <= 0 || ids.size() == 1) {
+      bus.write_frames(frames);
+      for (int id : ids) sent_us[id].push_back(us(now));
+    } else {
+      // Each motor's frame in its own write, motor i at now + i * stagger_us.
+      for (size_t i = 0; i < ids.size(); i++) {
+        const auto at = now + std::chrono::microseconds(static_cast<long long>(i * stagger_us));
+        while (Clock::now() < at - std::chrono::microseconds(100)) {  // keep reading replies meanwhile
+          if (bus.wait_frames(rx, at - std::chrono::microseconds(100))) process(rx);
+        }
+        while (Clock::now() < at) {
+        }
+        bus.write_frames({frames[i]});
+        sent_us[ids[i]].push_back(us(Clock::now()));
+      }
+    }
     r.cycles++;
   }
   r.seconds = std::chrono::duration<double>(Clock::now() - start).count();
@@ -337,8 +337,20 @@ PipeResult run_pipelined(Adapter& bus, const std::vector<int>& ids, DataType typ
     if (bus.wait_frames(rx, drain_end)) process(rx);
   }
   for (int id : ids) {
-    r.motors[id].sent = bus.requests_sent(static_cast<uint8_t>(id)) - sent0[id];
-    r.motors[id].received = bus.replies_received(static_cast<uint8_t>(id)) - recv0[id];
+    const auto& snt = sent_us[id];
+    const auto& rcv = rx_us[id];
+    const Pairing p = pair_replies(snt, rcv, Adapter::kMinReplyUs);
+    r.motors[id].sent = snt.size();
+    r.motors[id].received = rcv.size();
+    r.lost[id] = p.lost;
+    r.unexpected[id] = p.unexpected;
+    for (size_t j = 0; j < rcv.size(); j++) {
+      const int64_t k = p.request_of_reply[j];
+      if (k < 0) continue;
+      r.latency_us[id].push_back(rcv[j] - snt[static_cast<size_t>(k)]);
+      const int64_t before = std::upper_bound(snt.begin(), snt.end(), rcv[j]) - snt.begin();
+      r.age[id][static_cast<int>(std::min<int64_t>(before - k, 9))]++;  // 1 = before the next request
+    }
   }
   r.adapter_errors = bus.adapter_errors() - err0;
   bus.bus_off(&r.status_after);
@@ -348,28 +360,31 @@ PipeResult run_pipelined(Adapter& bus, const std::vector<int>& ids, DataType typ
 
 void print_pipelined(const PipeResult& r, const std::vector<int>& ids) {
   std::printf("pipelined %.0f Hz: %llu ticks in %.2f s (%.1f Hz), late sends (> 25%% of a period) %llu, max send delay "
-              "%.0f us, max open requests per motor %zu\n",
+              "%.0f us\n",
               r.rate, static_cast<unsigned long long>(r.cycles), r.seconds, r.seconds > 0 ? r.cycles / r.seconds : 0.0,
-              static_cast<unsigned long long>(r.late_sends), r.max_send_delay_us, r.max_open);
+              static_cast<unsigned long long>(r.late_sends), r.max_send_delay_us);
   for (int id : ids) {
     const PerMotor m = r.motors.at(id);
     const auto lat = r.latency_us.count(id) ? r.latency_us.at(id) : std::vector<double>{};
     std::printf("  ID %d  sent %llu  recv %llu  lost %lld  | latency us p50 %.0f  p99 %.0f  p99.9 %.0f  max %.0f | age",
                 id, static_cast<unsigned long long>(m.sent), static_cast<unsigned long long>(m.received),
-                static_cast<long long>(m.lost()), percentile(lat, 0.5), percentile(lat, 0.99), percentile(lat, 0.999),
+                static_cast<long long>(r.lost.count(id) ? r.lost.at(id) : 0), percentile(lat, 0.5), percentile(lat, 0.99), percentile(lat, 0.999),
                 percentile(lat, 1.0));
     uint64_t n = 0;
     if (r.age.count(id)) {
       for (const auto& [a, c] : r.age.at(id)) n += c;
       for (const auto& [a, c] : r.age.at(id)) std::printf("  %d%s: %.2f%%", a, a == 9 ? "+" : "", 100.0 * c / n);
     }
-    const uint64_t re = r.realigned.count(id) ? r.realigned.at(id) : 0;
     const uint64_t un = r.unexpected.count(id) ? r.unexpected.at(id) : 0;
-    if (re || un) {
-      std::printf("  | realigned %llu unexpected %llu", static_cast<unsigned long long>(re),
-                  static_cast<unsigned long long>(un));
-    }
+    if (un) std::printf("  | unexpected %llu", static_cast<unsigned long long>(un));
     std::printf("\n");
+    if (r.gaps.count(id)) {
+      const auto& g = r.gaps.at(id);
+      std::printf("        reply gaps > 5 ms: %zu  (at s, ms):", g.size());
+      for (size_t i = 0; i < g.size() && i < 12; i++) std::printf(" %.3f/%.1f", g[i].first, g[i].second);
+      if (g.size() > 12) std::printf(" ...");
+      std::printf("\n");
+    }
   }
   std::printf("  adapter: %s, adapter ERR lines %llu\n", r.status_after.c_str(),
               static_cast<unsigned long long>(r.adapter_errors));
@@ -413,7 +428,7 @@ int main(int argc, char** argv) {
     const auto unknown = a.unknown(kKnown);
     if (!unknown.empty() || !a.positional().empty()) {
       std::cerr << "usage: bus_test [--id 1,2] [--duration 10] [--rate 0] [--brs] [--rt] [--sp NOM,DATA | --sweep]\n"
-                   "                [--timeout-ms T] [--type float|int32|int16] [--late-log] [--pipeline [--stale-ms 20]] [--port P] [--config F] [--debug]\n";
+                   "                [--timeout-ms T] [--type float|int32|int16] [--late-log] [--pipeline [--stagger-us 0]] [--port P] [--config F] [--debug]\n";
       if (!unknown.empty()) std::cerr << "unknown option --" << unknown.front() << "\n";
       return 2;
     }
@@ -476,15 +491,21 @@ int main(int argc, char** argv) {
     }
 
     bus.set_brs(brs);
+    if (cfg.retransmit) {  // config [bus] retransmit, RAM only
+      const std::string want = *cfg.retransmit ? "1" : "0";
+      if (bus.conf_get("can.automatic_retransmission") != want) bus.conf_set("can.automatic_retransmission", want);
+    }
+    const std::string retrans = bus.conf_get("can.automatic_retransmission");
     if (a.has("pipeline")) {
       if (rate <= 0) throw std::runtime_error("--pipeline needs --rate, e.g. --rate 1000");
       if (sweep) throw std::runtime_error("--pipeline cannot be combined with --sweep");
       if (!plan.empty()) guard.set(plan[0].first, plan[0].second);
-      std::printf("timing: nominal %s, data %s, BRS %s\n", plan.empty() ? sp_text(guard.original_nominal()).c_str()
-                                                                         : sp_text(plan[0].first).c_str(),
+      const double stagger = a.num("stagger-us", cfg.stagger_us);
+      std::printf("timing: nominal %s, data %s, BRS %s, retransmit %s, stagger %.0f us\n",
+                  plan.empty() ? sp_text(guard.original_nominal()).c_str() : sp_text(plan[0].first).c_str(),
                   plan.empty() ? sp_text(guard.original_data()).c_str() : sp_text(plan[0].second).c_str(),
-                  brs ? "on" : "off");
-      const PipeResult r = run_pipelined(bus, ids, type, rate, duration, a.num("stale-ms", 20));
+                  brs ? "on" : "off", retrans == "1" ? "on" : retrans == "0" ? "off" : "?", stagger);
+      const PipeResult r = run_pipelined(bus, ids, type, rate, duration, stagger);
       print_pipelined(r, ids);
       if (cli::g_stop) std::printf("interrupted (Ctrl-C)\n");
       return std::string(r.grade()) == "PASS" ? 0 : 1;

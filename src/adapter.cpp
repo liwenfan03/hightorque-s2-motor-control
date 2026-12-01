@@ -394,7 +394,8 @@ void Adapter::drain(std::chrono::microseconds t) {
   frames_.clear();
 }
 
-std::vector<std::string> Adapter::command(const std::string& line, std::chrono::microseconds timeout) {
+std::vector<std::string> Adapter::command(const std::string& line, std::chrono::microseconds timeout,
+                                          size_t value_lines) {
   if (line.rfind("can send", 0) == 0) {
     throw std::invalid_argument("Adapter::command refuses \"can send\": build frames with the protocol functions");
   }
@@ -404,8 +405,16 @@ std::vector<std::string> Adapter::command(const std::string& line, std::chrono::
   err_count_ = 0;
   write_all(line + "\n");
   const auto deadline = Clock::now() + timeout;
-  while (ok_count_ == 0 && err_count_ == 0) {
+  auto have_values = [&] { return value_lines > 0 && other_lines_.size() >= value_lines; };
+  while (ok_count_ == 0 && err_count_ == 0 && !have_values()) {
     if (!pump(deadline)) break;
+  }
+  if (ok_count_ == 0 && err_count_ == 0 && have_values()) {
+    // Older firmware follows the value with "OK": take it now so it cannot answer the next command.
+    const auto grace = Clock::now() + std::chrono::milliseconds(3);
+    while (ok_count_ == 0 && err_count_ == 0) {
+      if (!pump(grace)) break;
+    }
   }
   auto result = other_lines_;
   other_lines_.clear();
@@ -413,7 +422,7 @@ std::vector<std::string> Adapter::command(const std::string& line, std::chrono::
 }
 
 std::string Adapter::conf_get(const std::string& key) {
-  for (const auto& l : command("conf get " + key)) {
+  for (const auto& l : command("conf get " + key, std::chrono::milliseconds(500), 1)) {
     if (l.rfind("ERR", 0) == 0) return "";
     return l;
   }
@@ -428,7 +437,7 @@ void Adapter::conf_set(const std::string& key, const std::string& value) {
 }
 
 bool Adapter::bus_off(std::string* status_line) {
-  for (const auto& line : command("can status")) {
+  for (const auto& line : command("can status", std::chrono::milliseconds(500), 1)) {
     if (line.find("busoff=") == std::string::npos) continue;
     if (status_line) *status_line = line;
     return line.find("busoff=1") != std::string::npos;

@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +17,9 @@
 #include "hts2/adapter.hpp"
 #include "hts2/config.hpp"
 #include "hts2/motor.hpp"
+#include "hts2/pairing.hpp"
 #include "hts2/protocol.hpp"
+#include "hts2/zero.hpp"
 
 using namespace hts2;
 
@@ -561,6 +564,198 @@ static void test_config() {
     std::printf("FAIL config file: %s\n", e.what());
     g_failed++;
   }
+  {
+    const Config c = parse_config("[bus]\nretransmit = 0\nstagger_us = 200\n");
+    check("config: retransmit 0", c.retransmit && !*c.retransmit);
+    check("config: stagger_us", c.stagger_us == 200);
+    check("config: retransmit unset by default", !parse_config("[bus]\nbrs = 1\n").retransmit);
+    bool threw = false;
+    try {
+      parse_config("[bus]\nstagger_us = -5\n");
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    check("config: negative stagger rejected", threw);
+  }
+}
+
+static void test_zero() {
+  // wrap / effective zero (same logic as the old project)
+  check_near("wrap 0.7 -> -0.3", wrap_turns(0.7), -0.3);
+  check_near("wrap -0.6 -> 0.4", wrap_turns(-0.6), 0.4);
+  check_near("wrap 0.5 -> -0.5", wrap_turns(0.5), -0.5);
+  check_near("effective zero after a lost turn", effective_zero(1.07162, 0.10), 0.07162);
+  check_near("effective zero same frame", effective_zero(-0.15892, -0.10), -0.15892);
+  check_near("effective zero two turns", effective_zero(0.2, 2.25), 2.2);
+
+  // file round trip, model stored, other IDs kept
+  char tmpl[] = "/tmp/hts2_zero_XXXXXX";
+  const int fd = mkstemp(tmpl);
+  if (fd >= 0) ::close(fd);
+  const std::string path = tmpl;
+  ZeroRecord a{1, "4530_02", 0.444655, "2026-11-30 10:00:00"};
+  ZeroRecord b{2, "5036_02", -0.158920, "2026-11-30 10:00:01"};
+  std::string err;
+  check("zero: save 1", save_zero(path, a, &err));
+  check("zero: save 2", save_zero(path, b, &err));
+  a.position = 0.5;
+  check("zero: replace 1", save_zero(path, a, &err));
+  const auto r1 = load_zero(path, 1), r2 = load_zero(path, 2);
+  check("zero: load 1", r1 && r1->model == "4530_02" && std::fabs(r1->position - 0.5) < 1e-9);
+  check("zero: load 2 kept", r2 && r2->model == "5036_02" && std::fabs(r2->position + 0.15892) < 1e-9 &&
+                                 r2->time == "2026-11-30 10:00:01");
+  check("zero: missing id", !load_zero(path, 3));
+  std::remove(path.c_str());
+  check("zero: line format", format_zero_line(b) == "id=2 model=5036_02 position=-0.158920 time=2026-11-30 10:00:01");
+  check("zero: old-format line (no model) parses with empty model",
+        parse_zero_line("id=2 position=0.071289 time=x") && parse_zero_line("id=2 position=0.071289 time=x")->model.empty());
+
+  // limits from config
+  const Config cfg = parse_config("[limits]\n1 = -170, 170\n2 = -90, 90\n3 = -180, 10\n");
+  const auto l1 = joint_limits(cfg, 1), l2 = joint_limits(cfg, 2);
+  check("limits: ID 1 +-170", l1 && std::fabs(l1->max - 170.0 / 360) < 1e-12);
+  check("limits: ID 2 +-90", l2 && std::fabs(l2->min + 0.25) < 1e-12);
+  check("limits: none for ID 4", !joint_limits(cfg, 4));
+  bool threw = false;
+  try {
+    joint_limits(cfg, 3);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  check("limits: -180 refused (must be strictly inside)", threw);
+  check("limits: within", within_limits(*l2, 0.1, 0.1 + 0.2) && !within_limits(*l2, 0.1, 0.1 + 0.26) &&
+                              within_limits(*l2, 0.1, 0.1 + 0.255, 0.01));
+  check_near("limits: clamp", clamp_to_limits(*l2, 0.1, 0.5), 0.35);
+
+  // minimum jerk
+  check_near("min_jerk 0", min_jerk(0), 0);
+  check_near("min_jerk 0.5", min_jerk(0.5), 0.5);
+  check_near("min_jerk 1", min_jerk(1), 1);
+  check_near("min_jerk duration vel-limited", min_jerk_duration(0.25, 0.2, 10), 1.875 * 0.25 / 0.2);
+  check_near("min_jerk duration acc-limited", min_jerk_duration(0.25, 10, 0.5), std::sqrt(5.7735 * 0.25 / 0.5));
+
+  // GoZeroPlan against a simple simulated motor: follows the command with a first-order lag (time
+  // constant 20 ms) but stops short by static friction (cannot move when the error < 0.004 r).
+  GoZeroOptions o;
+  const double start = 0.30, target = 0.05;
+  const double T = min_jerk_duration(target - start, o.vel_max, o.acc);
+  GoZeroPlan plan(start, target, T, l2, o);
+  double pos = start, vel = 0, max_v = 0, max_step = 0, prev_cmd = start;
+  const double dt = 0.001;
+  bool settled = false;
+  double t = 0;
+  for (int k = 0; k < static_cast<int>((T + 10) / dt); k++, t += dt) {
+    MotorState s;
+    s.position = pos;
+    s.velocity = vel;
+    const double c = plan.command(t, s);
+    max_step = std::max(max_step, std::fabs(c - prev_cmd));
+    prev_cmd = c;
+    double v = (c - pos) / 0.02;
+    if (std::fabs(c - pos) < 0.004) v = 0;  // static friction
+    vel = v;
+    pos += v * dt;
+    max_v = std::max(max_v, std::fabs(v));
+    if (plan.settled()) {
+      settled = true;
+      break;
+    }
+  }
+  check("plan: settles", settled);
+  check("plan: final error within tolerance", std::fabs(pos - target) <= o.tolerance);
+  check("plan: correction used (friction)", std::fabs(plan.correction()) > 0.001);
+  check("plan: correction bounded", std::fabs(plan.correction()) <= o.correction_max + 1e-12);
+  check("plan: command step per tick small (<= 1.875 vmax dt)", max_step <= 1.875 * 0.25 / T * dt * 1.01 + 1e-6);
+  check("plan: done in T + a few s", t < T + 5);
+  // Limits clamp the command: a target at the edge plus correction never leaves them.
+  GoZeroPlan edge(0.2, 0.0, 0.0, JointLimits{-0.01, 0.01}, o);
+  MotorState far;
+  far.position = 0.03;
+  far.velocity = 0.0;
+  double c = 0;
+  for (int k = 0; k < 2000; k++) c = edge.command(k * 0.001, far);
+  check("plan: command clamped to limits", c >= -0.01 - 1e-12 && c <= 0.01 + 1e-12);
+}
+
+// ---- offline reply pairing (pairing.hpp) ----------------------------------------------------------
+// Requests every 1000 us; reply k at sent[k] + lat[k]; `drop` = requests whose reply is missing.
+static Pairing simulate(size_t n, const std::vector<double>& lat, const std::vector<size_t>& drop,
+                        std::vector<double>* rx_out = nullptr) {
+  std::vector<double> sent, rx;
+  for (size_t k = 0; k < n; k++) sent.push_back(1000.0 * k);
+  for (size_t k = 0; k < n; k++) {
+    if (std::find(drop.begin(), drop.end(), k) != drop.end()) continue;
+    rx.push_back(sent[k] + lat[k]);
+  }
+  std::sort(rx.begin(), rx.end());
+  if (rx_out) *rx_out = rx;
+  return pair_replies(sent, rx, 200);
+}
+
+static bool answered_exactly(const Pairing& p, size_t n, const std::vector<size_t>& drop) {
+  for (size_t k = 0; k < n; k++) {
+    const bool dropped = std::find(drop.begin(), drop.end(), k) != drop.end();
+    if (p.request_answered[k] == dropped) return false;
+  }
+  return true;
+}
+
+static void test_pairing() {
+  const size_t n = 200;
+  {
+    const Pairing p = simulate(n, std::vector<double>(n, 600), {});
+    check("pairing: no loss, all paired", p.lost == 0 && p.unexpected == 0 && answered_exactly(p, n, {}));
+  }
+  {
+    const std::vector<size_t> drop = {50};
+    const Pairing p = simulate(n, std::vector<double>(n, 600), drop);
+    check("pairing: one loss in the middle is located", p.lost == 1 && answered_exactly(p, n, drop));
+  }
+  {
+    const std::vector<size_t> drop = {0, 1, 199};
+    const Pairing p = simulate(n, std::vector<double>(n, 600), drop);
+    check("pairing: losses at the start and at the end", p.lost == 3 && answered_exactly(p, n, drop));
+  }
+  {
+    // True latency just above one period (age 2): must not be read as a loss.
+    const std::vector<size_t> drop = {120};
+    const Pairing p = simulate(n, std::vector<double>(n, 1014), drop);
+    check("pairing: latency > period, one loss located", p.lost == 1 && answered_exactly(p, n, drop));
+  }
+  {
+    // Burst loss of 30 replies (beyond the window).
+    std::vector<size_t> drop;
+    for (size_t k = 60; k < 90; k++) drop.push_back(k);
+    const Pairing p = simulate(n, std::vector<double>(n, 650), drop);
+    check("pairing: burst of 30 lost replies", p.lost == 30 && answered_exactly(p, n, drop));
+  }
+  {
+    // USB hiccup: replies 100..102 arrive together at 102.6 ms, plus a real loss later.
+    std::vector<double> lat(n, 600);
+    lat[100] = 2600;
+    lat[101] = 1600;
+    const std::vector<size_t> drop = {150};
+    const Pairing p = simulate(n, lat, drop);
+    check("pairing: late batch is not a loss", p.lost == 1 && p.unexpected == 0 && answered_exactly(p, n, drop));
+  }
+  {
+    // Jitter (500..800 us) with scattered losses.
+    std::vector<double> lat(n);
+    for (size_t k = 0; k < n; k++) lat[k] = 500 + (k * 37 % 300);
+    const std::vector<size_t> drop = {5, 77, 78, 140};
+    const Pairing p = simulate(n, lat, drop);
+    check("pairing: jitter + scattered losses", p.lost == 4 && answered_exactly(p, n, drop));
+  }
+  {
+    const Pairing p = pair_replies({0, 1000}, {}, 200);
+    check("pairing: no replies", p.lost == 2 && p.request_of_reply.empty());
+  }
+  {
+    // A reply too early for any open request (e.g. a stray answer) is unexpected, not paired.
+    const Pairing p = pair_replies({0, 1000}, {50, 600, 1600}, 200);
+    check("pairing: too-early reply is unexpected", p.unexpected == 1 && p.request_of_reply[0] == -1 &&
+                                                        p.request_of_reply[1] == 0 && p.request_of_reply[2] == 1);
+  }
 }
 
 int main() {
@@ -571,6 +766,8 @@ int main() {
   test_adapter_pty();
   test_identity_guard();
   test_config();
+  test_zero();
+  test_pairing();
   std::printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed ? 1 : 0;
 }

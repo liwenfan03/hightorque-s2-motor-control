@@ -96,6 +96,13 @@ Config parse_config(const std::string& text, const std::string& name) {
       } else if (key == "brs") {
         if (value != "0" && value != "1") throw std::runtime_error(where + ": brs must be 0 or 1");
         c.brs = value == "1";
+      } else if (key == "retransmit") {
+        if (value != "0" && value != "1") throw std::runtime_error(where + ": retransmit must be 0 or 1");
+        c.retransmit = value == "1";
+      } else if (key == "stagger_us") {
+        const double v = parse_double(value, where);
+        if (v < 0 || v > 1000) throw std::runtime_error(where + ": stagger_us must be between 0 and 1000");
+        c.stagger_us = v;
       } else {
         throw std::runtime_error(where + ": unknown key '" + key + "' in [bus]");
       }
@@ -109,6 +116,12 @@ Config parse_config(const std::string& text, const std::string& name) {
 std::string apply_bus_config(Adapter& bus, const Config& cfg) {
   bus.set_brs(cfg.brs);
   std::string text;
+  std::string retrans;
+  if (cfg.retransmit) {
+    const std::string want = *cfg.retransmit ? "1" : "0";
+    if (bus.conf_get("can.automatic_retransmission") != want) bus.conf_set("can.automatic_retransmission", want);
+    retrans = *cfg.retransmit ? ", retransmit on" : ", retransmit off";
+  }
   if (cfg.nominal_sp && cfg.data_sp) {
     const double clk = bus.can_clock_hz();
     const BitTiming nom = BitTiming::for_bitrate(clk, 1e6, *cfg.nominal_sp, 17);
@@ -125,7 +138,7 @@ std::string apply_bus_config(Adapter& bus, const Config& cfg) {
   } else {
     text = "adapter timing unchanged";
   }
-  return text + (cfg.brs ? ", BRS on" : ", BRS off");
+  return text + (cfg.brs ? ", BRS on" : ", BRS off") + retrans;
 }
 
 Config load_config(const std::string& path) {

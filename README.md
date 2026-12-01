@@ -4,7 +4,7 @@
 
 旧电机（4438 / 5047，旧协议 v3.1.2）的驱动在另一个项目 `~/Documents/research/motor_control` 里。**两套协议不兼容**：旧工具发出的帧，新电机会当成运动指令执行，详见 [docs/protocol_notes.md](docs/protocol_notes.md) 的事故记录，反过来也一样。
 
-## 当前状态（2026-11-30）
+## 当前状态（2026-12-01）
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -12,9 +12,23 @@
 | 1 | 协议层，加 golden 测试（实测帧、PDF 例子、厂家代码的字节数组、假 adapter） | ✅ 离线测试通过 |
 | 2 | 只读工具 `s2_tool`：scan / version / query / query-all，stop / brake（带身份检查） | ✅ 硬件验证通过（2026-11-30）：两个电机都找到，身份 OK，所有回复格式和代码一致，stop 正常；0x0F 不支持 |
 | 3 | 采样点和带宽测试（`bus_test`，只发查询帧） | ✅ 2026-11-30：20 组采样点全部 0 丢包 → 默认 80.0% / 76.5% + BRS（启动时写 RAM）；**1 kHz 流水线 60 s 两个电机 0 丢包**，延迟 p50 1.1 / 1.8 ms |
-| 4 | 逐个测厂家的 case（每个都先给方案再跑） | 下一步 |
+| 4 | 逐个测厂家的 case：`s2_tool case`（1 kHz 流水线，每个 tick 都做安全检查，结束时先 brake 再 stop，并打印运动报告和通信报告） | ✅ 2026-12-01：**所有 case 都在两个电机上一起跑通**（结果见 [docs/protocol_notes.md](docs/protocol_notes.md)）。换成 mjbots fdcanusb 后，**两个电机 × MIT float 1 kHz 30 s：0 丢包**，延迟 p50 0.65 / 0.62 ms，age 1 = 100%（见下面的 adapter 一节）。set-zero / go-zero 还没在硬件上测 |
 | 5 | 控制循环和 1 kHz 流水线（position / velocity / torque / impedance），零点，限位 | — |
 | 6 | 一拖多、周期返回 | — |
+
+## adapter
+
+**用 mjbots fdcanusb，固件 2025-09 以后的版本**（VID:PID 1209:2323）。`s2_tool adapter` 能看到 `can.cancel_all_ms`，说明固件够新。
+
+高擎 "CANFD调试器 V1.5.1022" 跑的是 fdcanusb 固件 2022 年以前的旧 fork，两个电机 × 大于 8 字节的帧在 1 kHz 下约 60 ms 就溢出：adapter 报 ERR、延迟升到 19 ms、stop 帧丢失。上游 2025-09 的几处修复（e68e922：去掉 sprintf 并打包 USB 包；2dbb31a：32 格发送队列）解决了这个问题。**不要再用高擎板子跑多电机 1 kHz。**
+
+换到 mjbots 后发现两件事（2026-12-01）：
+1. **电机会漏收紧跟在另一帧后面到达的请求。** 两条请求放在一次 USB write 里，在总线上就是背靠背发出。开 BRS 时一帧只有约 35 µs，第二个电机偶尔收不到：2 字节查询帧下丢 1.1%，顺序反过来丢 5.6%；每个电机单独跑都是 0。CAN 错误计数为 0，问题在电机固件。解决办法：`config/motors.conf` 里设 `[bus] stagger_us = 200`，每个电机单独一次 write，电机 i 在 tick + i × 200 µs 发出。实测 ≥ 100 µs 就是 0 丢包。高擎板子发得慢，两帧之间天然有间隔，所以以前没暴露出来。
+2. 同理，**两条请求不能连着发给同一个电机**。runner 以前在 run 阶段最后一条命令之后立刻发 brake，每次都丢 1 帧。现在退出阶段从下一拍开始。
+
+配置文件里还有 `retransmit = 0`：启动时在 RAM 里关掉 adapter 的自动重传（mjbots 新固件默认开），这样每一帧丢包都会出现在报告里。
+
+**通信报告怎么读**：回复不带序号，配对在 run 结束后离线完成（`include/hts2/pairing.hpp`）。丢包数 = 请求数 − 回复数，是准的；确定丢的是哪一帧，靠"回复不可能早于请求 200 µs 以内"这个约束。旧的在线 FIFO 配对在丢 1 帧后会整体错位，延迟和 age 都多算一拍，现在不会了。丢包分 run 阶段和退出阶段（brake / stop）两栏，报告会列出每一帧丢失请求的发送时间。
 
 ## 电机
 
@@ -45,6 +59,49 @@ cmake --build build -j
 ```
 每个命令都可以加 `--dry-run`：只打印要发的帧，不打开串口。默认 ID 取 config 里的全部电机。
 
+## s2_tool case（阶段 4，会让电机动）
+
+```
+./build/s2_tool case brake --id 1
+./build/s2_tool case torque --id 1 --tqe 0.1
+./build/s2_tool case velocity --id 1 --vel 0.05 --duration 0.5 --silence 1   # watchdog 测试
+./build/s2_tool case mit --id 1,2 --kp 15 --kd 1 --delta-deg 6        # kp: Nm/圈，kd: Nm·s/圈
+./build/s2_tool case sine --id 1,2 --amp-deg 8 --freq 0.5 --duration 30  # 0x20 正弦往复，适合长时间测通信
+# 轨迹跟踪对比（同一条正弦参考，打印跟踪误差 RMS / 最大 / 平均滞后）
+./build/s2_tool case track --id 1,2 --amp-deg 15 --freq 0.5 --method pva --duration 10                          # 0x20：电机自己规划，会滞后
+./build/s2_tool case track --id 1,2 --amp-deg 15 --freq 0.5 --method mit --kp 20 --kd 1 --ff-tqe 0.07,0.14 --duration 10  # 0x21：p_ref + v_ref + 摩擦前馈
+```
+0x20 会落后轨迹：电机把每个目标都当成要停下来的终点，始终留出一段刹车距离 v²/(2a)。go-zero 实测中途落后 12.8° / 6.2°，但终点精度不受影响。
+要精确跟踪就用 `track --method mit`：每一拍发参考位置、参考速度（前馈）和摩擦前馈力矩，参考整体提前 `--lead-ms 0.5` 以补偿总线延迟。
+
+2026-12-01 实测（两个电机一起，1 kHz，0 丢包）：推荐 `--kp 50 --kd 1 --ff-tqe 0.09,0.18`（转动时的摩擦，比静止测出的大约 30%）。
+
+| 参考轨迹（峰值速度） | ID 1 RMS / 最大 | ID 2 RMS / 最大 |
+|---|---|---|
+| 0x20 pva，±15° 0.5 Hz（对照） | 3.20° / 4.51° | 1.83° / 2.77° |
+| ±20° 0.25 Hz（0.09 r/s） | 0.067° / 0.205° | 0.124° / 0.327° |
+| ±5° 1 Hz（0.09 r/s） | 0.126° / 0.293° | 0.355° / 0.681° |
+| ±15° 0.5 Hz（0.13 r/s），30 s | 0.119° / 0.304° | 0.263° / 0.486° |
+| ±12° 1 Hz（0.21 r/s） | 0.313° / 0.539° | 0.860° / 1.372° |
+
+速度越高误差越大，并且平均滞后为正，说明还有一部分和速度有关的摩擦没有补上；下一步加粘滞摩擦前馈和惯量前馈。kd 在 0.5 到 1.5 之间对结果影响很小。
+目标位置都相对起始位置（新电机还没设零点）。每个 tick 都检查安全：离起点 `--max-travel-deg 30`、速度 `--max-vel 0.3`、fault、`--max-stale 20` 个 tick 没收到回复，任何一个电机触发，所有电机一起停。
+参数有硬上限（`tools/s2_tool.cpp` 里的 `kCap...`），超过直接拒绝。最后打印运动报告和通信报告（丢包率、延迟、age）。
+
+## 零点：set-zero / zero / go-zero
+
+```
+./build/s2_tool set-zero --id 1,2     # 先用手把关节转到零位，再运行：发 stop，存下当前位置（不写电机）
+./build/s2_tool zero                  # 只查询：存的零点、现在离零点多少度、在不在限位内
+./build/s2_tool go-zero --id 1,2      # 会动：打印计划后立即开始，两个电机同步回零，再 brake → stop（Ctrl-C 随时停）
+```
+逻辑和旧项目一样（`include/hts2/zero.hpp`）：
+- 零点文件是 `~/.hightorque_s2/zero_positions.txt`。旧电机用的是 `~/.hightorque/`，因为两边 ID 都是 1 和 2，所以必须分开。每条记录**还存了型号**，型号对不上 go-zero 就拒绝。
+- 角度 = `wrap(raw − zero)`，折算到 ±180°。读数多出整圈（比如断电后多圈计数丢了）也不影响。
+- 限位取 `config/motors.conf` 的 `[limits]`（ID 1 ±170°，ID 2 ±90°），必须严格在 ±180° 以内。电机在限位外时拒绝运动，运动中离开限位立刻停。`--force` 可以跳过限位检查。
+- 回零用一条最小加加速度（min-jerk）轨迹，所有电机同时出发、同时到达。默认 `--vel 0.2 --acc 0.5`。到位后有一个慢积分补偿静摩擦造成的误差（`--corr-rate 0.5 --corr-max-deg 10.8`），误差在 `--tol-deg 0.72` 以内并停稳 `--settle 0.3` 秒才算到达。
+- 每个 tick 发 0x20（位置 + 速度 + 加速度）帧，以 1 kHz 流水线运行，安全检查和通信报告和 `case` 一样。
+
 ## bus_test（阶段 3）
 
 ```
@@ -53,6 +110,7 @@ cmake --build build -j
 ./build/bus_test --sweep --duration 10         # 5 × 4 组采样点，开 BRS，约 3.5 分钟
 ./build/bus_test --sp 0.80,0.765 --brs --rate 1000 --duration 60 --rt   # 指定一组，1 kHz（同步方式）
 ./build/bus_test --pipeline --rate 1000 --sp 0.80,0.765 --brs --duration 60 --rt   # 流水线：按固定节拍发，不等回复
+./build/bus_test --pipeline --rate 1000 --brs --duration 30 --rt --stagger-us 0     # 不错开（默认取 config 的 stagger_us）
 ```
 同步方式（发 → 等回复 → 再发）每个周期至少要一次往返，RTT 约 1 ms，所以 1 kHz 必须用流水线。
 流水线模式的 age = 回复晚了几个节拍：1 表示在下一个节拍之前就到了。
@@ -65,4 +123,5 @@ PASS = 0 丢包、0 迟到、adapter 无错误；WARN = 不丢包但有回复迟
 2. 本库只能通过类型化的函数构造帧。`Adapter::command()` 会拒绝 `can send`，也永远不发数据类型 0。
 3. 模式码 0x00 的查询帧不会让电机动（已实测）。其他所有帧都算"运动或系统"命令（`is_motion_or_system()`）。
 4. adapter 的时序只写 RAM，不写 flash。
-5. BRS（5 Mbps 数据段）默认关闭，等阶段 3 测出不丢包的时序再打开。
+5. BRS（5 Mbps 数据段）和采样点按 `config/motors.conf` 设置（阶段 3 已验证）。
+6. 多电机的流水线一定要错开（`stagger_us`），同一个电机的两条请求之间至少隔一拍。

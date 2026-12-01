@@ -98,8 +98,12 @@ class Adapter {
 
   // Raw adapter command (e.g. "conf get can.termination"); returns the lines printed before "OK" /
   // "ERR" (an "ERR ..." line is included).  Refuses "can send".
+  // value_lines > 0: the command answers with that many lines and may not send "OK" at all (mjbots
+  // fdcanusb firmware 2025: "conf get" and "can status" print only the value); return as soon as they
+  // arrived, then swallow a trailing "OK" for a few ms (older firmware sends one).  0 = wait for OK / ERR.
   std::vector<std::string> command(const std::string& line,
-                                   std::chrono::microseconds timeout = std::chrono::milliseconds(500));
+                                   std::chrono::microseconds timeout = std::chrono::milliseconds(500),
+                                   size_t value_lines = 0);
   // "conf get KEY" -> value text ("" if the adapter does not know the key).
   std::string conf_get(const std::string& key);
   // "conf set KEY VALUE" in RAM (never "conf write"); throws on ERR.

@@ -6,6 +6,7 @@
 #include <iostream>
 #include <thread>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <sstream>
@@ -22,8 +23,25 @@
 #include <sched.h>
 #include <sys/mman.h>
 #endif
+#include <sys/stat.h>
 
 namespace cli {
+
+// --log FILE: create the parent directories and check the file can be written BEFORE anything is sent
+// (the runner opens it again for writing).  Throws if it cannot.
+inline void prepare_log(const std::string& path) {
+  if (path.empty()) return;
+  const auto slash = path.find_last_of('/');
+  if (slash != std::string::npos && slash > 0) {
+    const std::string dir = path.substr(0, slash);
+    for (size_t i = 1; i <= dir.size(); i++) {
+      if (i == dir.size() || dir[i] == '/') ::mkdir(dir.substr(0, i).c_str(), 0755);  // mkdir -p
+    }
+  }
+  std::FILE* f = std::fopen(path.c_str(), "a");
+  if (!f) throw std::runtime_error("cannot write log file " + path + " (nothing was sent)");
+  std::fclose(f);
+}
 
 inline std::atomic<bool> g_stop{false};
 

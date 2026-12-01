@@ -13,6 +13,8 @@ add_library(hts2
   src/adapter.cpp
   src/config.cpp
   src/motor.cpp
+  src/runner.cpp
+  src/zero.cpp src/pairing.cpp
 )
 target_include_directories(hts2 PUBLIC include)
 target_compile_options(hts2 PRIVATE -Wall -Wextra)
