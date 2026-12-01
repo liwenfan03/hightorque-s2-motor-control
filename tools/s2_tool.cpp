@@ -43,6 +43,10 @@
 //                     shows whether the motor has a command watchdog
 //        --log FILE (CSV of every reply)  --no-rt (real-time thread is on by default)
 //
+//   s2_tool test list | all | <name> [--id 1,2] [--out DIR]
+//        MOVES THE MOTORS.  Fixed hardware tests with a PASS / WARN / FAIL verdict (tools/test_suite.hpp);
+//        results (CSV, reports, summary.txt) in logs/test_<date>_<time>/ unless --out.
+//
 //   s2_tool set-zero --id 1[,2]       host-side zero: stop the motor, store where it is now (turn it by hand
 //                                     first).  Nothing is written to the motor.  File: --zero-file, default
 //                                     ~/.hightorque_s2/zero_positions.txt (also stores the model)
@@ -76,6 +80,7 @@
 #include <vector>
 
 #include "cli.hpp"
+#include "test_suite.hpp"
 #include "hts2/adapter.hpp"
 #include "hts2/config.hpp"
 #include "hts2/motor.hpp"
@@ -100,11 +105,14 @@ const std::vector<std::string> kKnownOptions = {"port", "config", "type", "brs",
                                                 "method", "ff-tqe", "lead-ms",
                                                 // zero
                                                 "zero-file", "tol-deg", "settle", "timeout", "corr-rate",
-                                                "corr-max-deg", "force"};
+                                                "corr-max-deg", "force",
+                                                // test
+                                                "out"};
 
 void usage() {
   std::cerr << "usage: s2_tool list|status|adapter|scan|version|query|query-all|stop|brake [options]\n"
                "       s2_tool case <name> --id 1[,2] [parameters]   (moves motors; see the top of tools/s2_tool.cpp)\n"
+               "       s2_tool test list | all | <name>             (moves motors; PASS / WARN / FAIL)\n"
                "  --id 1,2  --q state|temp|nomode|power  --type float|int32|int16  --max-id 126\n"
                "  --port PATH  --config FILE  --brs  --timeout-ms 20  --debug  --dry-run  --raw\n";
 }
@@ -899,7 +907,7 @@ int main(int argc, char** argv) {
   try {
     cli::Args a(argc, argv);
     const auto& pos = a.positional();
-    if (pos.empty() || (pos.size() != 1 && pos[0] != "case")) {
+    if (pos.empty() || (pos.size() != 1 && pos[0] != "case" && pos[0] != "test")) {
       usage();
       return 2;
     }
@@ -910,12 +918,17 @@ int main(int argc, char** argv) {
       return 2;
     }
     const std::string cmd = pos[0];
+    if (cmd == "test" && (pos.size() != 2 || pos[1] == "list")) {
+      if (pos.size() != 2) throw std::runtime_error("usage: s2_tool test list | all | <name> [--id 1,2] [--out DIR]");
+      suite::Env env;
+      return suite::run(env, "list");
+    }
     if (cmd == "list") {
       for (const auto& p : Adapter::detect()) std::cout << p << "\n";
       return 0;
     }
     const std::vector<std::string> known_cmds = {"status", "adapter", "scan", "version", "query", "query-all", "stop", "brake", "case",
-                                                "set-zero", "zero", "go-zero"};
+                                                "set-zero", "zero", "go-zero", "test"};
     bool known = false;
     for (const auto& k : known_cmds) known = known || k == cmd;
     if (!known) {
@@ -973,6 +986,21 @@ int main(int argc, char** argv) {
     if (cmd == "set-zero") return cmd_set_zero(c, a, ids);
     if (cmd == "zero") return cmd_zero(c, a, ids);
     if (cmd == "go-zero") return cmd_go_zero(c, a, ids);
+    if (cmd == "test") {
+      if (c.dry) throw std::runtime_error("test has no --dry-run");
+      suite::Env env;
+      env.bus = c.bus.get();
+      env.cfg = &c.cfg;
+      env.type = c.type;
+      env.timeout = c.timeout;
+      env.ids = ids;
+      env.zero_path = zero_path(a);
+      env.out_dir = a.str("out");
+      env.stop_flag = &cli::g_stop;
+      cli::install_ctrl_c();
+      if (!a.has("no-rt")) cli::make_realtime(1000);
+      return suite::run(env, pos[1]);
+    }
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";
     return 1;

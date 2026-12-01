@@ -25,6 +25,7 @@ foreach(tool s2_tool bus_test)
   target_compile_options(${tool} PRIVATE -Wall -Wextra)
   target_compile_definitions(${tool} PRIVATE HTS2_SOURCE_DIR="${CMAKE_SOURCE_DIR}")  # finds config/motors.conf
 endforeach()
+target_sources(s2_tool PRIVATE tools/test_suite.cpp)
 
 find_package(Threads REQUIRED)
 enable_testing()

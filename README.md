@@ -88,6 +88,19 @@ cmake --build build -j
 目标位置都相对起始位置（新电机还没设零点）。每个 tick 都检查安全：离起点 `--max-travel-deg 30`、速度 `--max-vel 0.3`、fault、`--max-stale 20` 个 tick 没收到回复，任何一个电机触发，所有电机一起停。
 参数有硬上限（`tools/s2_tool.cpp` 里的 `kCap...`），超过直接拒绝。最后打印运动报告和通信报告（丢包率、延迟、age）。
 
+## s2_tool test：固定测试，输出 PASS / WARN / FAIL
+
+```
+./build/s2_tool test list        # 列出所有测试项
+./build/s2_tool test mit-track   # 只跑一项
+./build/s2_tool test all         # 全部按顺序跑，最后打印汇总表
+```
+- 两个电机一起跑，1 kHz，参数固定。每一项都是去程加回程，结束时关节回到起点附近。
+- 存了零位的话，开始前会检查关节在零位 ±30° 以内，否则拒绝运行，提示先跑 go-zero。
+- 结果（CSV、报告、summary.txt）保存在 `logs/test_<日期>_<时间>/`，可以用 `--out` 指定目录。
+- 结论取三个维度里最差的：通信、安全、运动。安全类 FAIL 会让 `test all` 立即停止；运动精度类 FAIL 只记录，继续跑下一项。
+- 稳态丢包：0 帧是 PASS；不超过 max(1 帧, 0.01%) 是 WARN；更多是 FAIL。阈值见 `tools/test_suite.cpp`。
+
 ## 零点：set-zero / zero / go-zero
 
 ```
