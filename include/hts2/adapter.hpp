@@ -41,7 +41,33 @@ struct BitTiming {
   int quanta() const { return 1 + seg1 + seg2; }
   double sample_point() const { return automatic() ? -1.0 : static_cast<double>(1 + seg1) / quanta(); }
   double bitrate(double clock_hz) const { return automatic() ? -1.0 : clock_hz / (prescaler * quanta()); }
+  // A timing with `quanta` tq per bit and the sample point after `1 + seg1` tq; sjw = min(sjw_max, seg2).
+  // Nearest achievable timing for `bitrate` at sample point `sp` with prescaler 1 (throws if the
+  // clock is not a multiple of the bit rate).
+  static BitTiming for_bitrate(double clock_hz, double bitrate, double sp, int sjw_max);
+  static BitTiming make(int prescaler, int quanta, int seg1, int sjw_max) {
+    BitTiming t;
+    t.prescaler = prescaler;
+    t.seg1 = seg1;
+    t.seg2 = quanta - 1 - seg1;
+    t.sjw = sjw_max < t.seg2 ? sjw_max : t.seg2;
+    return t;
+  }
 };
+
+// "can status" line, e.g. "lec=7 dlec=7 err=0 warn=0 busoff=0 pexc=0 tdc=0".
+//   lec / dlec: last error code in the nominal / data phase since the last read
+//               (0 none, 1 stuff, 2 form, 3 ack, 4 bit1, 5 bit0, 6 crc, 7 no change)
+//   err: error passive, warn: error warning, busoff: bus-off, pexc: protocol exception
+struct CanStatus {
+  int lec = -1, dlec = -1, err = -1, warn = -1, busoff = -1, pexc = -1, tdc = -1;
+  bool valid() const { return busoff >= 0; }
+  bool clean() const {
+    return valid() && (lec == 0 || lec == 7) && (dlec == 0 || dlec == 7) && err == 0 && warn == 0 && busoff == 0 &&
+           pexc == 0;
+  }
+};
+CanStatus parse_can_status(const std::string& line);
 
 class Adapter {
  public:

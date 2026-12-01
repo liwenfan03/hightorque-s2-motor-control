@@ -17,10 +17,12 @@ add_library(hts2
 target_include_directories(hts2 PUBLIC include)
 target_compile_options(hts2 PRIVATE -Wall -Wextra)
 
-add_executable(s2_tool tools/s2_tool.cpp)
-target_link_libraries(s2_tool PRIVATE hts2)
-target_compile_options(s2_tool PRIVATE -Wall -Wextra)
-target_compile_definitions(s2_tool PRIVATE HTS2_SOURCE_DIR="${CMAKE_SOURCE_DIR}")  # finds config/motors.conf
+foreach(tool s2_tool bus_test)
+  add_executable(${tool} tools/${tool}.cpp)
+  target_link_libraries(${tool} PRIVATE hts2)
+  target_compile_options(${tool} PRIVATE -Wall -Wextra)
+  target_compile_definitions(${tool} PRIVATE HTS2_SOURCE_DIR="${CMAKE_SOURCE_DIR}")  # finds config/motors.conf
+endforeach()
 
 find_package(Threads REQUIRED)
 enable_testing()

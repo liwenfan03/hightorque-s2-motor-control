@@ -360,6 +360,20 @@ static void test_adapter_format() {
   check("timing 5M sample point 13/17", std::fabs(d.sample_point() - 13.0 / 17) < 1e-9);
   check("timing 5M bitrate", std::fabs(d.bitrate(85e6) - 5e6) < 1e-3);
   check("timing auto", BitTiming{}.automatic() && BitTiming{}.sample_point() < 0);
+  // bus_test sweep grid at 85 MHz: nominal 85 tq, data 17 tq
+  const BitTiming n80 = BitTiming::make(1, 85, 67, 17);
+  check("make 1M 80%", n80.seg2 == 17 && n80.sjw == 17 && n80.quanta() == 85);
+  const BitTiming n82 = BitTiming::make(1, 85, 69, 17);
+  check("make 1M 82.4% sjw clipped to seg2", n82.seg2 == 15 && n82.sjw == 15);
+  const BitTiming d76 = BitTiming::make(1, 17, 12, 4);
+  check("make 5M 76.5%", d76.seg2 == 4 && d76.sjw == 4 && std::fabs(d76.sample_point() - 13.0 / 17) < 1e-9);
+  const BitTiming d82 = BitTiming::make(1, 17, 13, 4);
+  check("make 5M 82.4% sjw 3", d82.seg2 == 3 && d82.sjw == 3);
+  CanStatus cs = parse_can_status("lec=7 dlec=7 err=0 warn=0 busoff=0 pexc=0 tdc=0");
+  check("can status clean", cs.valid() && cs.clean() && cs.tdc == 0);
+  cs = parse_can_status("lec=7 dlec=4 err=1 warn=1 busoff=1 pexc=0 tdc=0");
+  check("can status bus-off", cs.busoff == 1 && cs.dlec == 4 && !cs.clean());
+  check("can status garbage", !parse_can_status("OK").valid());
 }
 
 // Fake adapter on a pseudo terminal: answers "can send" with OK + a reply line in the format our
@@ -526,11 +540,23 @@ static void test_config() {
     }
     check((std::string("config: rejects ") + bad).c_str(), threw);
   }
+  const Config sp = parse_config("[bus]\nnominal_sp = 0.80\ndata_sp = 0.765\nbrs = 1\n");
+  check("config: sample points", sp.nominal_sp && *sp.nominal_sp == 0.80 && sp.data_sp && *sp.data_sp == 0.765 && sp.brs);
+  bool threw_sp = false;
+  try {
+    parse_config("[bus]\ndata_sp = 0.3\n");
+  } catch (const std::runtime_error&) {
+    threw_sp = true;
+  }
+  check("config: rejects sample point 0.3", threw_sp);
+  check("for_bitrate 0.70 @ 85 tq = 70.6%", BitTiming::for_bitrate(85e6, 1e6, 0.70, 17).seg1 == 59);
+  check("for_bitrate 0.765 @ 17 tq = 76.5%", BitTiming::for_bitrate(85e6, 5e6, 0.765, 4).seg1 == 12);
   // The shipped config file parses.
   try {
     const Config f = load_config(HTS2_SOURCE_DIR "/config/motors.conf");
     check("config: shipped file", f.models.at(1) == "4530_02" && f.models.at(2) == "5036_02" &&
-                                      f.limits_deg.at(1).second == 170 && f.limits_deg.at(2).first == -90);
+                                      f.limits_deg.at(1).second == 170 && f.limits_deg.at(2).first == -90 &&
+                                      f.brs && f.nominal_sp && *f.nominal_sp == 0.80);
   } catch (const std::exception& e) {
     std::printf("FAIL config file: %s\n", e.what());
     g_failed++;

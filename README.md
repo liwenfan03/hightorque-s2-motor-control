@@ -11,8 +11,8 @@
 | 0 | 项目骨架；adapter 通信层（从旧项目复制并改写） | ✅ 完成 |
 | 1 | 协议层，加 golden 测试（实测帧、PDF 例子、厂家代码的字节数组、假 adapter） | ✅ 离线测试通过 |
 | 2 | 只读工具 `s2_tool`：scan / version / query / query-all，stop / brake（带身份检查） | ✅ 硬件验证通过（2026-11-30）：两个电机都找到，身份 OK，所有回复格式和代码一致，stop 正常；0x0F 不支持 |
-| 3 | 采样点和带宽测试（只发查询帧） | 下一步 |
-| 4 | 逐个测厂家的 case（每个都先给方案再跑） | — |
+| 3 | 采样点和带宽测试（`bus_test`，只发查询帧） | ✅ 2026-11-30：20 组采样点全部 0 丢包 → 默认 80.0% / 76.5% + BRS（启动时写 RAM）；**1 kHz 流水线 60 s 两个电机 0 丢包**，延迟 p50 1.1 / 1.8 ms |
+| 4 | 逐个测厂家的 case（每个都先给方案再跑） | 下一步 |
 | 5 | 控制循环和 1 kHz 流水线（position / velocity / torque / impedance），零点，限位 | — |
 | 6 | 一拖多、周期返回 | — |
 
@@ -44,6 +44,20 @@ cmake --build build -j
 ./build/s2_tool stop --id 1                # 先核对型号，对上了才发 stop
 ```
 每个命令都可以加 `--dry-run`：只打印要发的帧，不打开串口。默认 ID 取 config 里的全部电机。
+
+## bus_test（阶段 3）
+
+```
+./build/bus_test --duration 10                 # 当前时序（自动），不开 BRS
+./build/bus_test --duration 10 --brs           # 当前时序，开 BRS
+./build/bus_test --sweep --duration 10         # 5 × 4 组采样点，开 BRS，约 3.5 分钟
+./build/bus_test --sp 0.80,0.765 --brs --rate 1000 --duration 60 --rt   # 指定一组，1 kHz（同步方式）
+./build/bus_test --pipeline --rate 1000 --sp 0.80,0.765 --brs --duration 60 --rt   # 流水线：按固定节拍发，不等回复
+```
+同步方式（发 → 等回复 → 再发）每个周期至少要一次往返，RTT 约 1 ms，所以 1 kHz 必须用流水线。
+流水线模式的 age = 回复晚了几个节拍：1 表示在下一个节拍之前就到了。
+只发 `00 0B` 查询帧；开始前先核对型号；结束、出错或按 Ctrl-C 时都会恢复 adapter 原来的时序（只写 RAM）。
+PASS = 0 丢包、0 迟到、adapter 无错误；WARN = 不丢包但有回复迟到；FAIL = 有丢包或者 adapter 报错。
 
 ## 安全规则
 

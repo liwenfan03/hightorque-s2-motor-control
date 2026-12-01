@@ -2,6 +2,9 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <iostream>
+#include <thread>
 #include <csignal>
 #include <cstdlib>
 #include <map>
@@ -9,6 +12,16 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#endif
 
 namespace cli {
 
@@ -83,5 +96,69 @@ inline std::vector<int> parse_id_list(const std::string& s) {
   if (out.empty()) throw std::runtime_error("empty --id list");
   return out;
 }
+
+// Ask the OS to treat the calling thread as a real-time thread (--rt).
+//   macOS: THREAD_TIME_CONSTRAINT_POLICY (the policy CoreAudio uses), no root needed.
+//   Linux: SCHED_FIFO priority 80 + mlockall (needs root or CAP_SYS_NICE / rtprio limit).
+// Returns false (with a message) if the OS refused.
+inline bool make_realtime(double hz) {
+#if defined(__APPLE__)
+  mach_timebase_info_data_t tb;
+  mach_timebase_info(&tb);
+  const double ticks_per_ns = static_cast<double>(tb.denom) / tb.numer;
+  const double period_ns = 1e9 / hz;
+  thread_time_constraint_policy_data_t pol;
+  pol.period = static_cast<uint32_t>(period_ns * ticks_per_ns);
+  pol.computation = static_cast<uint32_t>(0.5 * period_ns * ticks_per_ns);  // CPU time we need per period
+  pol.constraint = static_cast<uint32_t>(period_ns * ticks_per_ns);         // must be done within one period
+  pol.preemptible = 1;
+  const kern_return_t kr = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+                                             reinterpret_cast<thread_policy_t>(&pol),
+                                             THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+  if (kr != KERN_SUCCESS) {
+    std::cerr << "warning: thread_policy_set failed (" << kr << ")\n";
+    return false;
+  }
+  std::cerr << "real-time: macOS time-constraint policy, period " << period_ns / 1000 << " us\n";
+  return true;
+#elif defined(__linux__)
+  (void)hz;
+  if (::mlockall(MCL_CURRENT | MCL_FUTURE) != 0) std::cerr << "warning: mlockall failed\n";
+  sched_param sp{};
+  sp.sched_priority = 80;
+  if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) {
+    std::cerr << "warning: SCHED_FIFO failed (run as root or set rtprio in /etc/security/limits.conf)\n";
+    return false;
+  }
+  std::cerr << "real-time: SCHED_FIFO priority 80\n";
+  return true;
+#else
+  (void)hz;
+  std::cerr << "warning: --rt not supported on this OS\n";
+  return false;
+#endif
+}
+
+// Fixed-rate loop: sleep until the next period, then busy-wait the last 200 us for low jitter.
+class Rate {
+ public:
+  explicit Rate(double hz)
+      : period_(std::chrono::nanoseconds(static_cast<int64_t>(1e9 / hz))), next_(Clock::now() + period_) {}
+
+  void sleep() {
+    const auto spin = std::chrono::microseconds(200);
+    if (next_ - Clock::now() > spin) std::this_thread::sleep_until(next_ - spin);
+    while (Clock::now() < next_) {
+    }
+    next_ += period_;
+    // If we fell far behind (e.g. the process was paused), do not try to catch up.
+    if (Clock::now() > next_ + 10 * period_) next_ = Clock::now() + period_;
+  }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  std::chrono::nanoseconds period_;
+  Clock::time_point next_;
+};
 
 }  // namespace cli

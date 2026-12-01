@@ -12,6 +12,7 @@
 //   s2_tool brake [--id 1,2]          MODE_BRAKE (damping) } the motor reports the model in the config
 //
 // Common: --port PATH  --config FILE (default config/motors.conf)  --type T  --brs  --timeout-ms 20
+//         --adapter-timing (do not apply the config's sample points; default: apply them, RAM only)
 //         --debug (print adapter lines)  --dry-run (print the frames, open nothing, send nothing)
 //         --raw (print raw reply bytes)
 // Default --id: every motor in the config.
@@ -39,7 +40,7 @@ using namespace hts2;
 namespace {
 
 const std::vector<std::string> kKnownOptions = {"port", "config", "type", "brs", "timeout-ms", "debug", "dry-run",
-                                                "raw", "id", "q", "max-id"};
+                                                "raw", "id", "q", "max-id", "adapter-timing"};
 
 void usage() {
   std::cerr << "usage: s2_tool list|status|adapter|scan|version|query|query-all|stop|brake [options]\n"
@@ -358,6 +359,13 @@ int main(int argc, char** argv) {
       return off ? 1 : 0;
     }
     if (cmd == "adapter") return cmd_adapter(c);
+    if (!c.dry && !a.has("adapter-timing")) {
+      // config [bus]: sample points (RAM) + BRS.  --adapter-timing keeps whatever the adapter has.
+      Config bus_cfg = c.cfg;
+      bus_cfg.brs = bus_cfg.brs || a.has("brs");
+      const std::string text = apply_bus_config(*c.bus, bus_cfg);
+      if (a.has("debug")) std::cerr << "bus: " << text << "\n";
+    }
     if (!c.dry) {
       // Clear a bus-off left by an earlier run (the adapter does not recover by itself).
       std::string status;

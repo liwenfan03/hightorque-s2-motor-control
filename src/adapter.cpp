@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -62,6 +63,41 @@ std::vector<std::string> split(const std::string& s) {
 uint8_t sender_of(uint32_t id) { return decode_id(id).sender; }
 
 }  // namespace
+
+BitTiming BitTiming::for_bitrate(double clock_hz, double bitrate, double sp, int sjw_max) {
+  const double q = clock_hz / bitrate;
+  const int quanta = static_cast<int>(std::lround(q));
+  if (std::fabs(q - quanta) > 1e-6) {
+    throw std::runtime_error("CAN clock " + std::to_string(clock_hz) + " Hz is not a multiple of " +
+                             std::to_string(bitrate) + " bit/s");
+  }
+  const int seg1 = static_cast<int>(std::lround(sp * quanta + 1e-9)) - 1;  // 0.70 * 85 = 59.4999...
+  if (seg1 < 1 || seg1 > quanta - 2) throw std::runtime_error("sample point out of range");
+  return make(1, quanta, seg1, sjw_max);
+}
+
+CanStatus parse_can_status(const std::string& line) {
+  CanStatus s;
+  for (const auto& f : split(line)) {
+    const auto eq = f.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string k = f.substr(0, eq);
+    int v = -1;
+    try {
+      v = std::stoi(f.substr(eq + 1));
+    } catch (const std::exception&) {
+      continue;
+    }
+    if (k == "lec") s.lec = v;
+    if (k == "dlec") s.dlec = v;
+    if (k == "err") s.err = v;
+    if (k == "warn") s.warn = v;
+    if (k == "busoff") s.busoff = v;
+    if (k == "pexc") s.pexc = v;
+    if (k == "tdc") s.tdc = v;
+  }
+  return s;
+}
 
 std::vector<std::string> Adapter::detect() {
   std::vector<std::string> result;

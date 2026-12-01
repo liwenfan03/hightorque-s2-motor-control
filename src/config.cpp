@@ -1,5 +1,8 @@
 #include "hts2/config.hpp"
 
+#include "hts2/adapter.hpp"
+
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -86,6 +89,10 @@ Config parse_config(const std::string& text, const std::string& name) {
         } catch (const std::exception& e) {
           throw std::runtime_error(where + ": " + e.what());
         }
+      } else if (key == "nominal_sp" || key == "data_sp") {
+        const double v = parse_double(value, where);
+        if (v <= 0.5 || v >= 0.95) throw std::runtime_error(where + ": sample point must be between 0.5 and 0.95");
+        (key == "nominal_sp" ? c.nominal_sp : c.data_sp) = v;
       } else if (key == "brs") {
         if (value != "0" && value != "1") throw std::runtime_error(where + ": brs must be 0 or 1");
         c.brs = value == "1";
@@ -97,6 +104,28 @@ Config parse_config(const std::string& text, const std::string& name) {
     }
   }
   return c;
+}
+
+std::string apply_bus_config(Adapter& bus, const Config& cfg) {
+  bus.set_brs(cfg.brs);
+  std::string text;
+  if (cfg.nominal_sp && cfg.data_sp) {
+    const double clk = bus.can_clock_hz();
+    const BitTiming nom = BitTiming::for_bitrate(clk, 1e6, *cfg.nominal_sp, 17);
+    const BitTiming dat = BitTiming::for_bitrate(clk, 5e6, *cfg.data_sp, 4);
+    BitTiming cur_n, cur_d;
+    bus.get_bit_timing(cur_n, cur_d);
+    auto same = [](const BitTiming& a, const BitTiming& b) {
+      return a.prescaler == b.prescaler && a.sjw == b.sjw && a.seg1 == b.seg1 && a.seg2 == b.seg2;
+    };
+    if (!same(nom, cur_n) || !same(dat, cur_d)) bus.set_bit_timing(nom, dat);  // RAM only
+    char b[64];
+    std::snprintf(b, sizeof(b), "nominal %.1f%% / data %.1f%%", 100 * nom.sample_point(), 100 * dat.sample_point());
+    text = b;
+  } else {
+    text = "adapter timing unchanged";
+  }
+  return text + (cfg.brs ? ", BRS on" : ", BRS off");
 }
 
 Config load_config(const std::string& path) {
