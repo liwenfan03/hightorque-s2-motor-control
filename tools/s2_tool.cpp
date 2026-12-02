@@ -77,6 +77,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdarg>
 #include <cmath>
 #include <cstdio>
 #include <sstream>
@@ -87,6 +88,7 @@
 #include <vector>
 
 #include "cli.hpp"
+#include "run_output.hpp"
 #include "test_suite.hpp"
 #include "hts2/adapter.hpp"
 #include "hts2/config.hpp"
@@ -104,6 +106,23 @@ using namespace hts2;
 
 namespace {
 
+// printf to stdout and append to a report string (saved as report.txt).
+std::string& say(std::string& out, const char* f, ...) __attribute__((format(printf, 2, 3)));
+std::string& say(std::string& out, const char* f, ...) {
+  char b[1024];
+  va_list ap;
+  va_start(ap, f);
+  std::vsnprintf(b, sizeof(b), f, ap);
+  va_end(ap);
+  std::fputs(b, stdout);
+  out += b;
+  return out;
+}
+void say_str(std::string& out, const std::string& s) {
+  std::cout << s;
+  out += s;
+}
+
 const std::vector<std::string> kKnownOptions = {"port", "config", "type", "brs", "timeout-ms", "debug", "dry-run",
                                                 "raw", "id", "q", "max-id", "adapter-timing",
                                                 // case
@@ -117,7 +136,7 @@ const std::vector<std::string> kKnownOptions = {"port", "config", "type", "brs",
                                                 // test
                                                 "out",
                                                 // control
-                                                "mode", "profile", "amp", "center", "ramp", "vel-max", "damping",
+                                                "mode", "profile", "amp", "center", "ramp", "vel-max", "damping", "no-plot",
                                                 "gain-ramp", "limit-zone", "safe-vel", "max-start-deg", "control-config"};
 
 void usage() {
@@ -682,11 +701,13 @@ int cmd_case(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
                              "position, pos-vel, sine, track)");
   }
 
-  std::printf("case %s on ID", desc.c_str());
-  for (int id : ids) std::printf(" %d", id);
-  std::printf("  |  %s, %.0f Hz, %.1f s, max travel %.1f deg, max vel %.2f r/s%s\n", type_name(t), opt.rate, opt.duration,
-              360 * opt.max_travel, opt.max_vel,
-              opt.silence_s > 0 ? (", then " + std::to_string(opt.silence_s).substr(0, 3) + " s silence").c_str() : "");
+  std::string report;
+  std::string id_list;
+  for (int id : ids) id_list += " " + std::to_string(id);
+  say(report, "case %s on ID%s  |  %s, %.0f Hz, %.1f s, max travel %.1f deg, max vel %.2f r/s%s\n", desc.c_str(),
+      id_list.c_str(), type_name(t), opt.rate, opt.duration, 360 * opt.max_travel, opt.max_vel,
+      opt.silence_s > 0 ? (", then " + std::to_string(opt.silence_s).substr(0, 3) + " s silence").c_str() : "");
+  const std::string header = report;
 
   std::vector<std::unique_ptr<Motor>> owned;
   std::vector<Motor*> motors;
@@ -725,9 +746,9 @@ int cmd_case(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   cli::install_ctrl_c();
   if (!a.has("no-rt")) cli::make_realtime(opt.rate);
   const RunReport r = run_pipelined(*c.bus, motors, fn, opt);
-  std::cout << format_motion_report(r);
+  say_str(report, format_motion_report(r));
   if (track) {
-    std::cout << "tracking error p - p_ref (after the first period; lag > 0 = behind the reference):\n";
+    say_str(report, "tracking error p - p_ref (after the first period; lag > 0 = behind the reference):\n");
     for (size_t i = 0; i < n; i++) {
       const auto& e = track->err[i];
       double ss = 0, mx = 0;
@@ -737,16 +758,23 @@ int cmd_case(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
       }
       double lag = 0;
       for (double x : track->lag[i]) lag += x;
-      std::printf("  ID %d: rms %.3f deg, max %.3f deg, mean lag %+.3f deg  (%zu samples)\n", ids[i],
-                  e.empty() ? NAN : 360 * std::sqrt(ss / e.size()), 360 * mx,
-                  track->lag[i].empty() ? NAN : 360 * lag / track->lag[i].size(), e.size());
+      say(report, "  ID %d: rms %.3f deg, max %.3f deg, mean lag %+.3f deg  (%zu samples)\n", ids[i],
+          e.empty() ? NAN : 360 * std::sqrt(ss / e.size()), 360 * mx,
+          track->lag[i].empty() ? NAN : 360 * lag / track->lag[i].size(), e.size());
     }
   }
-  std::cout << format_link_report(r);
+  say_str(report, format_link_report(r));
   if (!opt.log_path.empty()) std::cout << "log: " << opt.log_path << "\n";
-  std::printf("RESULT: %s after %.2f of %.1f s%s%s   (link: %s)\n", r.stop == RunReport::Stop::Done ? "completed" : "STOPPED EARLY",
-              r.seconds, opt.duration, r.stop == RunReport::Stop::Done ? "" : " - ",
-              r.stop == RunReport::Stop::Done ? "" : stop_name(r.stop), r.link_grade());
+  char result[256];
+  std::snprintf(result, sizeof(result), "RESULT: %s after %.2f of %.1f s%s%s   (link: %s)",
+                r.stop == RunReport::Stop::Done ? "completed" : "STOPPED EARLY", r.seconds, opt.duration,
+                r.stop == RunReport::Stop::Done ? "" : " - ", r.stop == RunReport::Stop::Done ? "" : stop_name(r.stop),
+                r.link_grade());
+  say(report, "%s\n", result);
+  if (!a.has("no-plot")) {
+    out::save(out::new_dir("case-" + name), "", r, a.str("zero-file", default_zero_file()), "case " + name, {header.substr(0, header.size() - 1), result},
+              report);
+  }
   const bool ok = r.stop == RunReport::Stop::Done && std::string(r.link_grade()) == "PASS";
   return ok ? 0 : 1;
 }
@@ -919,20 +947,25 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
     return out;
   };
 
-  std::printf("control %s, profile %s, %.0f Hz, %.1f s\n", mname.c_str(), profile.c_str(), spec.rate, spec.duration);
+  std::string report;
+  std::vector<std::string> notes;
+  say(report, "control %s, profile %s, %.0f Hz, %.1f s\n", mname.c_str(), profile.c_str(), spec.rate, spec.duration);
   for (size_t i = 0; i < n; i++) {
     const auto& p = spec.motors[i];
-    std::printf("  ID %d: amp %g %s, freq %g Hz", ids[i], amp[i], pos_like ? "deg" : m == ControlMode::Velocity ? "deg/s" : "Nm",
-                freq[i]);
-    if (pos_like) std::printf(", center %+.2f deg", center[i].value_or(NAN));
-    if (pos_like) std::printf(", kp %g, kd %g, ff %g Nm", p.kp, p.kd, p.ff_tqe);
-    if (m == ControlMode::Position) std::printf(", vel-max %g deg/s, acc %g deg/s^2, lead %g ms", p.vel_max_dps, p.acc_dps2, p.lead_ms);
-    if (m == ControlMode::Velocity) std::printf(", acc %g deg/s^2", p.acc_dps2);
-    if (m == ControlMode::Torque) std::printf(", max-tqe %g Nm, damping %g, limit-zone %g deg", p.max_tqe, p.damping, p.limit_zone_deg);
-    if (m == ControlMode::Impedance) std::printf(", gain-ramp %g s", p.gain_ramp_s);
-    std::printf("\n");
+    std::string line;
+    char b[256];
+    std::snprintf(b, sizeof(b), "  ID %d: amp %g %s, freq %g Hz", ids[i], amp[i],
+                  pos_like ? "deg" : m == ControlMode::Velocity ? "deg/s" : "Nm", freq[i]);
+    line += b;
+    if (pos_like) std::snprintf(b, sizeof(b), ", center %+.2f deg, kp %g, kd %g, ff %g Nm", center[i].value_or(NAN), p.kp, p.kd, p.ff_tqe), line += b;
+    if (m == ControlMode::Position) std::snprintf(b, sizeof(b), ", vel-max %g deg/s, acc %g deg/s^2, lead %g ms", p.vel_max_dps, p.acc_dps2, p.lead_ms), line += b;
+    if (m == ControlMode::Velocity) std::snprintf(b, sizeof(b), ", acc %g deg/s^2", p.acc_dps2), line += b;
+    if (m == ControlMode::Torque) std::snprintf(b, sizeof(b), ", max-tqe %g Nm, damping %g, limit-zone %g deg", p.max_tqe, p.damping, p.limit_zone_deg), line += b;
+    if (m == ControlMode::Impedance) std::snprintf(b, sizeof(b), ", gain-ramp %g s", p.gain_ramp_s), line += b;
+    say(report, "%s\n", line.c_str());
+    notes.push_back(line.substr(2));
   }
-  std::printf("  safe-vel %g deg/s, max-start %g deg, config %s\n", spec.safe_vel_dps, spec.max_start_deg, file.path.c_str());
+  say(report, "  safe-vel %g deg/s, max-start %g deg, config %s\n", spec.safe_vel_dps, spec.max_start_deg, file.path.c_str());
 
   cli::install_ctrl_c();
   if (!a.has("no-rt")) cli::make_realtime(spec.rate);
@@ -941,11 +974,18 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
     std::printf("REFUSED (nothing was moved): %s\n", R.refused.c_str());
     return 1;
   }
-  std::cout << format_motion_report(*R.run) << format_control_report(spec, motors, R) << format_link_report(*R.run);
+  say_str(report, format_motion_report(*R.run) + format_control_report(spec, motors, R) + format_link_report(*R.run));
   if (!spec.log_path.empty()) std::cout << "log: " << spec.log_path << "\n";
   const bool done = R.run->stop == RunReport::Stop::Done;
-  std::printf("RESULT: %s after %.2f of %.1f s%s%s   (link: %s)\n", done ? "completed" : "STOPPED EARLY", R.run->seconds,
-              spec.duration, done ? "" : " - ", done ? "" : stop_name(R.run->stop), R.run->link_grade());
+  char result[256];
+  std::snprintf(result, sizeof(result), "RESULT: %s after %.2f of %.1f s%s%s   (link: %s)", done ? "completed" : "STOPPED EARLY",
+                R.run->seconds, spec.duration, done ? "" : " - ", done ? "" : stop_name(R.run->stop), R.run->link_grade());
+  say(report, "%s\n", result);
+  if (!a.has("no-plot")) {
+    notes.push_back(result);
+    out::save(out::new_dir("control-" + mname), "", *R.run, zero_path(a), "control " + mname + ", profile " + profile, notes,
+              report);
+  }
   return done && std::string(R.run->link_grade()) == "PASS" ? 0 : 1;
 }
 
@@ -1082,7 +1122,22 @@ int cmd_go_zero(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
     std::printf("  ID %u: start %+.2f deg -> final error %+.3f deg, correction %+.2f deg, %s\n", g.id,
                 360 * g.start_offset, 360 * g.final_error, 360 * g.correction, g.settled ? "settled" : "NOT settled");
   }
-  if (R.run) std::cout << format_motion_report(*R.run) << format_link_report(*R.run);
+  if (R.run) {
+    std::string report = format_motion_report(*R.run) + format_link_report(*R.run);
+    std::cout << report;
+    if (!a.has("no-plot")) {
+      std::vector<std::string> notes;
+      char b[256];
+      for (const auto& g : R.motors) {
+        std::snprintf(b, sizeof(b), "ID %u: %+.2f deg -> final error %+.3f deg, %s", g.id, 360 * g.start_offset,
+                      360 * g.final_error, g.settled ? "settled" : "NOT settled");
+        notes.push_back(b);
+      }
+      std::snprintf(b, sizeof(b), "result: %s (planned %.2f s), link %s", to_string(R.status), R.planned_s, R.run->link_grade());
+      notes.push_back(b);
+      out::save(out::new_dir("go-zero"), "", *R.run, path, "go-zero", notes, report);
+    }
+  }
   return R.status == GoZeroResult::Status::Reached ? 0 : 1;
 }
 

@@ -17,6 +17,7 @@
 #include "hts2/adapter.hpp"
 #include "hts2/config.hpp"
 #include "hts2/control.hpp"
+#include "hts2/plot.hpp"
 #include "hts2/motor.hpp"
 #include "hts2/pairing.hpp"
 #include "hts2/protocol.hpp"
@@ -849,6 +850,35 @@ static void test_control_helpers() {
   }
 }
 
+// ---- logs / plots (protocol decode_command, plot.hpp) ----------------------------------------------
+static void test_trace_helpers() {
+  for (DataType t : {DataType::Float, DataType::Int32, DataType::Int16}) {
+    const CommandValues m = decode_command(mit(t, 0.25, -0.1, 0.09, 50, 1));
+    check("decode_command: MIT pos / vel / tqe / kp / kd", m.mode == 0x21 && std::fabs(m.pos - 0.25) < 1e-3 &&
+                                                               std::fabs(m.vel + 0.1) < 1e-3 && std::fabs(m.tqe - 0.09) < 0.01 &&
+                                                               std::fabs(m.kp - 50) < 0.1 && std::fabs(m.kd - 1) < 0.1);
+    const CommandValues u = decode_command(pos_vel_tqe(t, 0.1, 0.05, std::nullopt));
+    check("decode_command: 0x1F unlimited torque -> NaN, vel is a limit", std::isnan(u.tqe) && u.vel_is_limit && u.tqe_is_limit);
+    const CommandValues c = decode_command(current(t, 0.2));  // int16 resolution 0.1 A
+    check("decode_command: current q", std::fabs(c.q - 0.2) < 1e-3 && std::isnan(c.pos));
+    const CommandValues v = decode_command(vel_acc(t, 0.05, 1.0));
+    check("decode_command: vel-acc", std::fabs(v.vel - 0.05) < 1e-3 && std::fabs(v.acc - 1.0) < 1e-2 && !v.vel_is_limit);
+  }
+  check("decode_command: brake has no values", std::isnan(decode_command(brake(DataType::Float)).pos));
+  {
+    // Constant acceleration 2 turns/s^2 sampled at 1 kHz: the estimate is 2 away from the ends.
+    MotorTrace m;
+    for (int k = 0; k < 200; k++) {
+      const double t = k * 0.001;
+      m.rx.push_back({t, Phase::Run, 0x21, 0, t * t, 2 * t, 0, 600, 1});
+    }
+    const auto a = estimate_acceleration(m);
+    double emax = 0;
+    for (int k = 20; k < 180; k++) emax = std::max(emax, std::fabs(a[k] - 2));
+    check("estimate_acceleration: constant 2 r/s^2", emax < 1e-6);
+  }
+}
+
 int main() {
   test_hardware_frames();
   test_pdf_examples();
@@ -860,6 +890,7 @@ int main() {
   test_zero();
   test_pairing();
   test_control_helpers();
+  test_trace_helpers();
   std::printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed ? 1 : 0;
 }

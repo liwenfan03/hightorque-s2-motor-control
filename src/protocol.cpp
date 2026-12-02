@@ -202,6 +202,50 @@ Command mit(DataType t, double turns, double turns_per_s, double tqe, double kp,
   return c;
 }
 
+CommandValues decode_command(const Command& c) {
+  CommandValues v;
+  if (c.data.empty()) return v;
+  v.mode = c.data[0];
+  const size_t w = c.type == DataType::Int16 ? 2 : 4;
+  size_t off = 2;
+  auto next = [&](Scale s) -> double {
+    if (off + w > c.data.size()) return NAN;
+    const double x = get_value(c.data.data() + off, c.type, s);
+    off += w;
+    return x;
+  };
+  switch (static_cast<Mode>(v.mode)) {
+    case Mode::Voltage: next(kVoltScale); v.q = next(kVoltScale); break;
+    case Mode::Current: next(kCurScale); v.q = next(kCurScale); break;
+    case Mode::Torque: v.tqe = next(kTqeScale); break;
+    case Mode::Velocity: v.vel = next(kVelScale); break;
+    case Mode::Position: v.pos = next(kPosScale); break;
+    case Mode::VelAcc: v.vel = next(kVelScale); v.acc = next(kAccScale); break;
+    case Mode::PosVelTqe:
+      v.pos = next(kPosScale);
+      v.vel = next(kVelScale);
+      v.tqe = next(kTqeScale);
+      v.vel_is_limit = v.tqe_is_limit = true;
+      if (std::fabs(v.tqe) >= 300) v.tqe = NAN;  // "unlimited"
+      break;
+    case Mode::PosVelAcc:
+      v.pos = next(kPosScale);
+      v.vel = next(kVelScale);
+      v.acc = next(kAccScale);
+      v.vel_is_limit = true;
+      break;
+    case Mode::Mit:
+      v.pos = next(kPosScale);
+      v.vel = next(kVelScale);
+      v.tqe = next(kTqeScale);
+      v.kp = next(kPidScale);
+      v.kd = next(kPidScale);
+      break;
+    default: break;
+  }
+  return v;
+}
+
 Command sys_reset() { return {DataType::Int16, {0x03, 0x03, 0x01}}; }
 Command sys_conf_write() { return {DataType::Int16, {0x03, 0x03, 0x02}}; }
 Command sys_rezero() { return {DataType::Int16, {0x03, 0x03, 0x03}}; }

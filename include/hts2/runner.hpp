@@ -23,6 +23,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -90,6 +91,34 @@ struct MotorRunStats {
 // miss a request meanwhile; losses in the first kStartTicks ticks are reported apart from the steady state.
 constexpr int kStartTicks = 10;
 
+// Everything that was sent and received, kept in memory for plots / analysis (times in s since the run
+// phase started; negative = the start-state queries are not included, so all t >= ~0).
+enum class Phase : uint8_t { Run = 0, Brake = 1, Stop = 2, Silence = 3 };
+struct TraceRx {
+  double t;
+  Phase phase;
+  int mode, fault;
+  double pos, vel, tqe;  // turns, turns / s, Nm (raw motor values)
+  double lat_us;         // NaN if no request fits (pairing.hpp)
+  int age;               // ticks, 0 if unpaired
+};
+struct TraceTx {
+  double t;
+  Phase phase;
+  CommandValues cmd;
+};
+struct MotorTrace {
+  uint8_t id = 0;
+  std::vector<TraceRx> rx;
+  std::vector<TraceTx> tx;
+  std::vector<double> lost_t;  // send time of every request without a reply
+};
+struct RunTrace {
+  double rate = 0;
+  double run_end = 0;  // s, when the run phase ended (exit starts)
+  std::vector<MotorTrace> motors;
+};
+
 struct RunReport {
   enum class Stop { Done, Reached, Timeout, Interrupted, Travel, Limits, Speed, Fault, Stale, AdapterError };
   Stop stop = Stop::Done;
@@ -104,6 +133,7 @@ struct RunReport {
   CanStatus after;
   uint64_t adapter_errors = 0;
   bool braked_to_rest = false;
+  std::shared_ptr<const RunTrace> trace;  // always set by run_pipelined
 
   uint64_t lost_run() const;
   uint64_t lost_exit() const;

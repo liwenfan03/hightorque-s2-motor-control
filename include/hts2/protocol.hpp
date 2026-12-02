@@ -130,6 +130,16 @@ Command pos_vel_acc(DataType t, double turns, double vel_max, double acc, Query 
 Command mit(DataType t, double turns, double turns_per_s, double tqe, double kp, double kd,
             Query q = Query::State);
 
+// What a control frame asks for (for logs and plots).  Fields the mode does not carry are NaN.
+// vel_is_limit: 0x1F / 0x20 carry a speed LIMIT, not a velocity setpoint.  tqe_is_limit: 0x1F max torque
+// ("unlimited" decodes to NaN).  For MIT, tqe is the feedforward term only.
+struct CommandValues {
+  uint8_t mode = 0;
+  double pos = NAN, vel = NAN, tqe = NAN, acc = NAN, kp = NAN, kd = NAN, q = NAN;  // q: current (A) / voltage (V)
+  bool vel_is_limit = false, tqe_is_limit = false;
+};
+CommandValues decode_command(const Command& c);
+
 // System commands: always int16, reply 03 <result> (except reset, which does not answer).
 Command sys_reset();                                 // 03 03 01
 Command sys_conf_write();                            // 03 03 02  (saves settings to motor flash)

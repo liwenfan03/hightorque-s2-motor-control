@@ -127,8 +127,10 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
     const char* phase;
     MotorState s;
   };
-  std::vector<Row> rows;
-  if (log) rows.reserve(static_cast<size_t>(opt.rate * (opt.duration + 2)) * motors.size());
+  std::vector<Row> rows;  // every reply (the trace), also the CSV
+  rows.reserve(static_cast<size_t>(opt.rate * (opt.duration + 2)) * motors.size());
+  std::vector<std::vector<CommandValues>> sent_cmd(motors.size());
+  double run_end_us = NAN;
 
   std::vector<uint64_t> last_reply_tick(motors.size(), 0);
   std::vector<Clock::time_point> last_rx(motors.size(), Clock::now());
@@ -147,7 +149,7 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
       rx_us[i].push_back(us(f.rx_time));
       MotorState s;
       if (!parse_reply(f.id, f.data, s) || !s.position) continue;
-      if (log) rows.push_back({i, reply, phase, s});
+      rows.push_back({i, reply, phase, s});
       st.last = s;
       st.max_gap_ticks = std::max(st.max_gap_ticks, tick - last_reply_tick[i]);
       last_reply_tick[i] = tick;
@@ -187,6 +189,7 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
     auto record = [&](size_t i, Clock::time_point t) {
       sent_us[i].push_back(us(t));
       sent_in_run[i].push_back(run_phase);
+      sent_cmd[i].push_back(decode_command(cmds[i]));
     };
     if (opt.stagger_us <= 0 || motors.size() == 1) {
       bus.write_frames(frames);
@@ -227,6 +230,41 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
         st.age[static_cast<int>(std::min<int64_t>(before - k, 9))]++;
       }
     }
+    // The trace (times relative to the run start).
+    auto tr = std::make_shared<RunTrace>();
+    tr->rate = opt.rate;
+    tr->run_end = std::isfinite(run_end_us) ? (run_end_us - run_start_us) * 1e-6 : NAN;
+    tr->motors.resize(motors.size());
+    auto phase_of = [](const char* p) {
+      const std::string s = p;
+      return s == "run" ? Phase::Run : s == "brake" ? Phase::Brake : s == "stop" ? Phase::Stop : Phase::Silence;
+    };
+    for (size_t i = 0; i < motors.size(); i++) {
+      MotorTrace& m = tr->motors[i];
+      m.id = motors[i]->id();
+      m.tx.reserve(sent_us[i].size());
+      for (size_t k = 0; k < sent_us[i].size(); k++) {
+        const double t = (sent_us[i][k] - run_start_us) * 1e-6;
+        m.tx.push_back({t, sent_in_run[i][k] ? Phase::Run : Phase::Brake, sent_cmd[i][k]});
+        if (!pairs[i].request_answered[k]) m.lost_t.push_back(t);
+      }
+    }
+    for (const Row& w : rows) {
+      const int64_t k = pairs[w.motor].request_of_reply[w.reply];
+      const auto& snt = sent_us[w.motor];
+      const double t_rx = rx_us[w.motor][w.reply];
+      double lat = NAN;
+      int age = 0;
+      if (k >= 0) {
+        lat = t_rx - snt[static_cast<size_t>(k)];
+        age = static_cast<int>(std::upper_bound(snt.begin(), snt.end(), t_rx) - snt.begin() - k);
+      }
+      const MotorState& s = w.s;
+      tr->motors[w.motor].rx.push_back({(t_rx - run_start_us) * 1e-6, phase_of(w.phase), s.mode ? *s.mode : -1,
+                                        s.fault ? *s.fault : -1, *s.position, s.velocity ? *s.velocity : NAN,
+                                        s.torque ? *s.torque : NAN, lat, age});
+    }
+    r.trace = tr;
     if (!log) return;
     std::fprintf(log, "# run phase starts at t_s=%.6f\n", run_start_us * 1e-6);
     for (const Row& w : rows) {
@@ -373,6 +411,7 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
     // The exit starts at the next tick, never right after the last command: a motor misses a request
     // that follows another one too closely (2026-12-01: the last run command was lost every time).
     Clock::time_point exit_from = due;
+    run_end_us = us(due);
 
     if (opt.silence_s > 0 && r.stop == RunReport::Stop::Done) {
       // Watchdog probe: send nothing, then look where the motors are.

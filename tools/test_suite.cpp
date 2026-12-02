@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "cli.hpp"
+#include "run_output.hpp"
 #include "hts2/motor.hpp"
 #include "hts2/runner.hpp"
 #include "hts2/zero.hpp"
@@ -121,7 +122,17 @@ struct Log {
   }
 };
 
-Log load_log(const std::string& path) {
+// The run's trace (in memory, full rate) as rows.
+Log log_from(const RunTrace& tr) {
+  static const char* ph[] = {"run", "brake", "stop", "silence"};
+  Log log;
+  for (const auto& m : tr.motors) {
+    for (const auto& r : m.rx) log.rows.push_back({r.t, ph[static_cast<int>(r.phase)], m.id, r.pos, r.vel, r.tqe, r.lat_us});
+  }
+  return log;
+}
+
+[[maybe_unused]] Log load_log(const std::string& path) {
   std::ifstream in(path);
   if (!in) throw std::runtime_error("cannot read " + path);
   Log log;
@@ -621,7 +632,6 @@ int run(Env& env, const std::string& which) {
         GoZeroOptions o;
         o.type = env.type;
         o.stop_flag = env.stop_flag;
-        o.log_path = dir + "/go-zero.csv";
         const GoZeroResult R = go_to_zero(*env.bus, motors, *env.cfg, env.zero_path, o);
         if (!R.run) {
           res.checks.push_back({Grade::Fail, "setup", std::string("refused: ") + to_string(R.status) + " " + R.detail});
@@ -638,7 +648,8 @@ int run(Env& env, const std::string& which) {
             key += fmt("%s%+.3f deg", key.empty() ? "" : " / ", e);
           }
           res.key = "final " + key;
-          std::ofstream(dir + "/go-zero.txt") << format_motion_report(*R.run) << format_link_report(*R.run);
+          out::save(dir, "go-zero", *R.run, env.zero_path, "test go-zero", {t->what}, format_motion_report(*R.run) + format_link_report(*R.run),
+                    true);
         }
       } else {
         // Joints must be near the stored zero (the tests move up to +-20 deg from where they start).
@@ -665,13 +676,12 @@ int run(Env& env, const std::string& which) {
           opt.type = env.type;
           opt.stagger_us = motors.size() > 1 ? env.cfg->stagger_us : 0;
           opt.stop_flag = env.stop_flag;
-          opt.log_path = dir + "/" + t->name + ".csv";
           const RunReport r = run_pipelined(*env.bus, motors, t->make(ctx), opt);
-          std::ofstream(dir + "/" + t->name + ".txt") << format_motion_report(r) << format_link_report(r);
+          out::save(dir, t->name, r, env.zero_path, "test " + t->name, {t->what}, format_motion_report(r) + format_link_report(r), true);
           link_checks(r, res);
           safety_checks(r, res, false);
-          if (r.stop == RunReport::Stop::Done) {
-            const Log log = load_log(opt.log_path);
+          if (r.stop == RunReport::Stop::Done && r.trace) {
+            const Log log = log_from(*r.trace);
             t->evaluate(Done{r, log, ctx.ids, ctx.mp}, res);
           }
           if (res.key.empty()) {
@@ -699,7 +709,7 @@ int run(Env& env, const std::string& which) {
     for (const auto& r : results) out(fmt("  %-12s %s   %s\n", r.name.c_str(), tag(r.verdict()), r.key.c_str()));
     if (stopped) out(fmt("  (%zu of %zu tests run)\n", results.size(), todo.size()));
   }
-  out(fmt("results: %s\n", dir.c_str()));
+  out(fmt("results: %s  (one <test>.html plot per test)\n", dir.c_str()));
   bool ok = !stopped;
   for (const auto& r : results) ok = ok && r.verdict() != Grade::Fail;
   return ok ? 0 : 1;
