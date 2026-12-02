@@ -86,6 +86,7 @@ struct GoZeroOptions {
   double brake_s = 0.5;
   std::string log_path;
   const std::atomic<bool>* stop_flag = nullptr;
+  RunObserver* observer = nullptr;  // optional (live plot)
 };
 
 // The trajectory + correction of one motor (pure: no I/O, used by go_to_zero and the tests).

@@ -5,8 +5,9 @@
 //   velocity   0x1E velocity + acceleration: host acceleration ramp, braking before the joint limits.
 //   torque     0x1B: host clamp (max-tqe), optional damping, outward torque faded out near the limits.
 //   impedance  MIT 0x21: kp / kd around the setpoint (ramped in over gain-ramp seconds).
-//              The MIT frame has NO torque limit: the motor gives kp x error.  Guards: kp cap, refuse to
-//              start more than max-start-deg from the first setpoint, stop outside the joint limits.
+//              The MIT frame has NO torque limit: the motor gives kp x error.  Guards: kp cap, gain ramp.
+//              No position limits (user, 2026-12-01): no travel / start-distance check; joint limits only
+//              if config [limits] has an entry (none now).
 //
 // Angles are degrees relative to the stored zero (zero.hpp, folded into +-180 deg); kp Nm/turn, kd
 // Nm*s/turn (the motor's units).  A zero is required for every motor.  Joint limits are optional: without
@@ -63,12 +64,12 @@ struct ControlSpec {
   DataType type = DataType::Float;
   double stagger_us = 200;
   double safe_vel_dps = 180;   // any motor faster -> stop all
-  double max_start_deg = 10;   // position / impedance: first setpoint at most this far from the joint
   double limit_margin_deg = 3; // stop when a joint goes this far past a limit
   double brake_s = 0.5;
   double skip_s = 0.2;         // error statistics ignore the first skip_s (mode switch)
   std::string log_path;
   const std::atomic<bool>* stop_flag = nullptr;
+  RunObserver* observer = nullptr;  // optional (live plot)
   std::vector<MotorControlParams> motors;  // one per motor
 };
 

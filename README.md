@@ -85,7 +85,7 @@ cmake --build build -j
 | ±12° 1 Hz（0.21 r/s） | 0.313° / 0.539° | 0.860° / 1.372° |
 
 速度越高误差越大，并且平均滞后为正，说明还有一部分和速度有关的摩擦没有补上；下一步加粘滞摩擦前馈和惯量前馈。kd 在 0.5 到 1.5 之间对结果影响很小。
-目标位置都相对起始位置（新电机还没设零点）。每个 tick 都检查安全：离起点 `--max-travel-deg 30`、速度 `--max-vel 0.3`、fault、`--max-stale 20` 个 tick 没收到回复，任何一个电机触发，所有电机一起停。
+目标位置都相对起始位置（新电机还没设零点）。每个 tick 都检查安全：速度 `--max-vel 0.3`、fault、`--max-stale 20` 个 tick 没收到回复，任何一个电机触发，所有电机一起停。**没有位置限制**（2026-12-01 按用户要求去掉）：默认不检查离起点多远；需要时可以手动加 `--max-travel-deg D`。
 参数有硬上限（`tools/s2_tool.cpp` 里的 `kCap...`），超过直接拒绝。最后打印运动报告和通信报告（丢包率、延迟、age）。
 
 ## 每次运行自动出图
@@ -102,6 +102,28 @@ cmake --build build -j
 - MIT 模式下，力矩图的虚线是按 MIT 公式 kp·(p_ref − p) + kd·(v_ref − v) + 前馈 算出来的指令力矩。
 - `--no-plot` 不保存；`--log FILE` 仍然会额外保存每一条回复的完整 CSV。
 - `test` 套件：每一项在结果目录里保存 `<测试名>.html`、`.csv`、`.txt`。
+
+## live 窗口：运行时实时显示（Tkinter）
+
+`case`、`control`、`go-zero`、`test` 开始运行时会自动弹出一个窗口（`tools/live_viewer.py`，Python 自带的 Tkinter，不用装任何包），每 100 ms 更新一次。**这个窗口只负责显示**，控制循环仍然全部是 C++：`s2_tool` 在本机 `127.0.0.1:8765` 提供数据（`include/hts2/live.hpp`），窗口去读。
+
+| 区域 | 内容 |
+|---|---|
+| 标题 | 命令名、角度相对零位还是起点 |
+| 三个大块 | **STATUS**：WAITING → RUNNING（运行时间）→ STOPPING（brake → stop）→ FINISHED（绿）/ STOPPED EARLY（红，写原因）/ CONNECTION LOST（s2_tool 在最终结果送到前就退出了，看终端）。**LOOP FREQUENCY**：运行中是最近 1 s 实测的发送频率（和回复频率），结束后是整次运行的平均值、late sends、最大发送延迟；≥ 99% 设定值为绿，95% 到 99% 黄，更低红。**LINK (loss)**：运行中是 sent − replies 的实时估计（"no loss so far"），结束后是精确配对的 PASS / WARN / FAIL 和每个电机的丢包数、丢包率、退出阶段丢包、latency p99 |
+| 参数行 | 这次运行的参数（模式、振幅、频率、kp / kd、前馈 ……） |
+| sent to the motor | 每个电机最新的一条命令：模式码和名字，pos / vel / acc / torque / kp / kd / 电流或电压（"≤" 表示这是上限，不是目标值；MIT 的 torque 是前馈 ff），**实测发送频率和回复频率（Hz，最近 1 s）**，sent − replies（1 到 2 正常，表示还在路上），最长回复间隔 |
+| measured | 实测的角度、角度 − 指令、速度、加速度、力矩、指令力矩；鼠标放在图上时显示那个时刻的值 |
+| 图（2 × 2） | 左上 angle、**右上 torque**、左下 velocity、右下 acceleration（由实测速度估算：前后各 5 个点，约 ±10 ms）；窗口大小按屏幕自动设，四个图不用滚动都能看到；实线是实测，同色虚线是指令；灰色底是退出阶段（brake / stop）；可选显示全部 / 最近 10 s / 2 s，可以 pause |
+| 底部 | 运行结束后显示停止原因和完整的运动报告、链路报告（丢包、延迟、age），以及 `plot.html` 保存的位置 |
+
+- 窗口留着就行：下一次运行会自动显示在同一个窗口里，并把窗口提到最前面；`test all` 的 15 项依次显示。关掉窗口后，下次运行会再弹出来。
+- 实时性：1 kHz 循环只把每个请求和回复复制进一个 lock-free 队列（不加锁、不分配内存、不做系统调用），`late sends` 和丢包统计不受影响。窗口里每个电机保留 500 Hz 的数据。
+- 参数：`--no-live` 关掉；`--live browser` 改用浏览器页面；`--no-open` 不自动打开，只打印怎么打开（以后 SSH 到 Ubuntu 时用）；`--live-port N` 换端口。
+- 用哪个 Python：默认用 PATH 里的 `python3`（这台 Mac 是 3.13，Tk 8.6），可以用环境变量 `S2_PYTHON=/path/to/python3` 指定。窗口的报错写在 `logs/live_viewer.log`。
+- 手动打开窗口：`python3 tools/live_viewer.py --port 8765`。
+- 不连电机预览：`./build/s2_tool live-demo --duration 10`（合成数据）。
+- 运行结束后照样保存 `plot.html` / `data.csv` / `report.txt`（上一节）。
 
 ## s2_tool control：四种控制（第 5 阶段）
 
@@ -121,7 +143,7 @@ cmake --build build -j
 
 - 角度都是相对存好的零位（度），速度 deg/s，力矩 Nm；kp 单位 Nm/圈，kd 单位 Nm·s/圈。
 - 轨迹：`hold`（position / impedance 保持在 center；velocity / torque 保持 amp 不变）、`step`（0.5 s 时跳变 amp）、`sine`（振幅在 ramp 秒内逐渐加上）、`square`。
-- `--center` 默认取关节当前的位置。position / impedance 的第一个参考点离关节超过 `max-start-deg`（10°）就拒绝启动。
+- `--center` 默认取关节当前的位置。关节离第一个参考点多远都可以启动（`max-start-deg` 已去掉，2026-12-01）：position 的参考点从关节当前位置按 vel-max / acc 平滑过去；impedance 的 kp / kd 在 `gain-ramp` 秒内从 0 加上去，所以离得远时不要把 `gain-ramp` 设成 0。
 - 默认参数在 `config/control.conf`。查找顺序：命令行 > `[mode.id]` > `[mode]` > `[common.id]` > `[common]` > 内置默认值；命令行里给一个值表示所有电机都用它，给逗号分隔的多个值表示按 `--id` 的顺序分别使用。
 - 必须先存过零位。**关节限位目前已经去掉**（2026-12-01，按用户要求，以后写 controller 时再加回来）：`config/motors.conf` 的 `[limits]` 没有条目时，不截取目标值，不在限位前刹车，也不减小朝外的力矩。如果某个 ID 配置了限位：启动时关节在限位外就拒绝，运行中超出限位 3° 立即停止。
 - 一直保留的保护：超速（`safe-vel`，现在是 360 deg/s，也是允许的最大值）、fault、长时间没有回复、adapter 报错，都会触发 brake → stop，Ctrl-C 也一样。
@@ -136,7 +158,7 @@ cmake --build build -j
 ./build/s2_tool test all         # 全部按顺序跑，最后打印汇总表
 ```
 - 两个电机一起跑，1 kHz，参数固定。每一项都是去程加回程，结束时关节回到起点附近。
-- 存了零位的话，开始前会检查关节在零位 ±30° 以内，否则拒绝运行，提示先跑 go-zero。
+- 不检查开始位置（2026-12-01 起去掉了零位 ±30° 的检查）：每项测试都相对关节当时的位置最多动 ±20°。
 - 结果（CSV、报告、summary.txt）保存在 `logs/test_<日期>_<时间>/`，可以用 `--out` 指定目录。
 - 结论取三个维度里最差的：通信、安全、运动。安全类 FAIL 会让 `test all` 立即停止；运动精度类 FAIL 只记录，继续跑下一项。
 - 稳态丢包：0 帧是 PASS；不超过 max(1 帧, 0.01%) 是 WARN；更多是 FAIL。阈值见 `tools/test_suite.cpp`。

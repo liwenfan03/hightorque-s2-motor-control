@@ -3,7 +3,10 @@
 //   2. examples of 《高擎S2电机 FDCAN 通信协议解析手册》 v1.0 (section numbers below)
 //   3. byte arrays of the vendor SDK (motor_fdcan_h730 @ 9041aca, src/hightorque_fdcan/hightorque_fdcan.c)
 //   4. the adapter text protocol against a fake adapter on a pseudo terminal
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -17,6 +20,7 @@
 #include "hts2/adapter.hpp"
 #include "hts2/config.hpp"
 #include "hts2/control.hpp"
+#include "hts2/live.hpp"
 #include "hts2/plot.hpp"
 #include "hts2/motor.hpp"
 #include "hts2/pairing.hpp"
@@ -879,6 +883,111 @@ static void test_trace_helpers() {
   }
 }
 
+// Live plot: server on a free port, events through the ring, JSON of /data, a second run resets.
+static std::string http_get(int port, const std::string& target) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = htons(static_cast<uint16_t>(port));
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+    ::close(fd);
+    return "";
+  }
+  const std::string req = "GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+  (void)!::write(fd, req.data(), req.size());
+  std::string out;
+  char b[8192];
+  for (;;) {
+    const ssize_t n = ::read(fd, b, sizeof(b));
+    if (n <= 0) break;
+    out.append(b, static_cast<size_t>(n));
+  }
+  ::close(fd);
+  return out;
+}
+
+static size_t count_of(const std::string& s, const std::string& what) {
+  size_t n = 0;
+  for (size_t i = s.find(what); i != std::string::npos; i = s.find(what, i + 1)) n++;
+  return n;
+}
+
+static void test_live_plot() {
+  LivePlot::Options o;
+  o.port = 0;
+  o.open_browser = false;
+  o.keep_hz = 500;
+  LivePlot lp(o);
+  check("live: server started", lp.ok() && lp.port() > 0);
+  if (!lp.ok()) return;
+  const std::string page = http_get(lp.port(), "/");
+  check("live: page served", page.find("200 OK") != std::string::npos && page.find("<canvas") != std::string::npos &&
+                                 page.find("S2 live plot") != std::string::npos);
+  check("live: unknown path 404", http_get(lp.port(), "/nope").find("404") != std::string::npos);
+  check("live: no page connected before a /data poll", !lp.page_connected());
+
+  lp.set_title("unit \"test\"");
+  RunInfo info;
+  info.rate = 1000;
+  info.duration = 1;
+  info.ids = {1, 2};
+  MotorState s0;
+  s0.position = 0.25;  // origin = start (no zero file)
+  info.start = {s0, s0};
+  lp.on_begin(info);
+  for (int k = 0; k < 1000; k++) {
+    for (size_t i = 0; i < 2; i++) {
+      CommandValues c;
+      c.mode = 0x1D;
+      c.pos = 0.25 + 0.001 * k / 1000;
+      lp.on_tx(i, k * 1e-3, Phase::Run, c);
+      MotorState s;
+      s.position = 0.25 + 0.001 * k / 1000;
+      s.velocity = 0.001;
+      s.torque = 0.1;
+      lp.on_rx(i, k * 1e-3 + 6e-4, Phase::Run, s);
+    }
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const std::string d = http_get(lp.port(), "/data?run=-1");
+  check("live: page connected after a poll", lp.page_connected());
+  check("live: json run 1, running", d.find("\"run\":1,") != std::string::npos && d.find("\"running\":true") != std::string::npos);
+  check("live: title escaped", d.find("\"title\":\"unit \\\"test\\\"\"") != std::string::npos);
+  check("live: sent / replies counted", count_of(d, "\"sent\":1000,\"rx\":1000") == 2);
+  check("live: 500 Hz kept of 1 kHz", count_of(d, "],[") == 2 * (500 - 1));
+  check("live: angle from the start, deg", d.find("[0.0006,0.000,0.36,0.100,0.000,null,null,0]") != std::string::npos);
+  check("live: last angle 0.36 deg", d.find("[0.9986,0.359,") != std::string::npos);
+  check("live: nothing dropped", d.find("\"dropped\":0") != std::string::npos);
+  // incremental poll: same session + run, from = what the page has
+  const size_t s1 = d.find("\"sess\":\"") + 8;
+  const std::string sess = d.substr(s1, d.find('"', s1) - s1);
+  const std::string inc = http_get(lp.port(), "/data?sess=" + sess + "&run=1&from=500,498");
+  check("live: incremental from", inc.find("\"from\":500,\"pts\":[]") != std::string::npos &&
+                                      inc.find("\"from\":498,\"pts\":[[") != std::string::npos);
+
+  RunReport r;
+  r.stop = RunReport::Stop::Done;
+  r.rate = 1000;
+  r.motors.resize(2);
+  lp.on_end(&r, "");
+  lp.set_note("plot saved: x.html");
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  const std::string e = http_get(lp.port(), "/data?run=-1");
+  check("live: ended", e.find("\"ended\":true") != std::string::npos && e.find("\"stop\":\"done\"") != std::string::npos);
+  check("live: summary has the link report", e.find("link result:") != std::string::npos);
+  check("live: note", e.find("\"note\":\"plot saved: x.html\"") != std::string::npos);
+
+  lp.set_title("second");
+  info.ids = {2};
+  info.start = {s0};
+  lp.on_begin(info);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  const std::string n2 = http_get(lp.port(), "/data?sess=" + sess + "&run=1&from=500,498");
+  check("live: second run resets", n2.find("\"run\":2,") != std::string::npos && n2.find("\"id\":2,\"sent\":0") != std::string::npos &&
+                                       n2.find("\"id\":1,") == std::string::npos && n2.find("\"note\":\"\"") != std::string::npos);
+}
+
 int main() {
   test_hardware_frames();
   test_pdf_examples();
@@ -891,6 +1000,7 @@ int main() {
   test_pairing();
   test_control_helpers();
   test_trace_helpers();
+  test_live_plot();
   std::printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed ? 1 : 0;
 }

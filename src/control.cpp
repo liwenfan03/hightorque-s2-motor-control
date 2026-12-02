@@ -220,15 +220,6 @@ ControlReport run_control(Adapter& bus, const std::vector<Motor*>& motors, const
       R.refused = b;
       return R;
     }
-    if (spec.mode == ControlMode::Position || spec.mode == ControlMode::Impedance) {
-      const Setpoint s0 = setpoint(i, 0);
-      if (std::fabs(s0.pos_deg - 360 * off) > spec.max_start_deg) {
-        std::snprintf(b, sizeof(b), "ID %u at %+.1f deg, first setpoint %+.1f deg: more than max-start-deg %.0f apart", m.id(),
-                      360 * off, s0.pos_deg, spec.max_start_deg);
-        R.refused = b;
-        return R;
-      }
-    }
   }
 
   auto st = std::make_shared<LoopState>();
@@ -315,12 +306,13 @@ ControlReport run_control(Adapter& bus, const std::vector<Motor*>& motors, const
   opt.rate = spec.rate;
   opt.duration = spec.duration;
   opt.type = spec.type;
-  opt.max_travel = 1.0;  // the joint limits are the bound here
+  opt.max_travel = INFINITY;  // no position limits (user, 2026-12-01); joint limits only if config [limits] has them
   opt.max_vel = spec.safe_vel_dps / 360;
   opt.brake_s = spec.brake_s;
   opt.stagger_us = n > 1 ? spec.stagger_us : 0;
   opt.log_path = spec.log_path;
   opt.stop_flag = spec.stop_flag;
+  opt.observer = spec.observer;
   for (size_t i = 0; i < n; i++) {
     const double m = spec.limit_margin_deg / 360;
     opt.pos_window.push_back({zero_eff[i] + lim[i].min - m, zero_eff[i] + lim[i].max + m});

@@ -37,7 +37,7 @@
 //                           [--lead-ms 0.5] (one-way bus delay)
 //                      prints the tracking error p - p_ref per motor (after the first period: amplitude ramp)
 //        targets are relative to the position at the start (no zero is stored for these motors yet)
-//        safety: --max-travel-deg 30 (from the start)  --max-vel 0.3 (r/s)  --max-stale 20 (ticks)
+//        safety: --max-vel 0.3 (r/s)  --max-stale 20 (ticks); no travel limit unless --max-travel-deg D is given
 //                --brake 0.5 (s)  Ctrl-C = brake + stop
 //        --silence S  (velocity / vel-acc only): after the run send NOTHING for S s, then query:
 //                     shows whether the motor has a command watchdog
@@ -84,7 +84,9 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "cli.hpp"
@@ -137,10 +139,12 @@ const std::vector<std::string> kKnownOptions = {"port", "config", "type", "brs",
                                                 "out",
                                                 // control
                                                 "mode", "profile", "amp", "center", "ramp", "vel-max", "damping", "no-plot",
-                                                "gain-ramp", "limit-zone", "safe-vel", "max-start-deg", "control-config"};
+                                                "gain-ramp", "limit-zone", "safe-vel", "control-config",
+                                                // live plot
+                                                "no-live", "live-port", "no-open", "live"};
 
 void usage() {
-  std::cerr << "usage: s2_tool list|status|adapter|scan|version|query|query-all|stop|brake [options]\n"
+  std::cerr << "usage: s2_tool list|status|adapter|scan|version|query|query-all|stop|brake|live-demo [options]\n"
                "       s2_tool case <name> --id 1[,2] [parameters]   (moves motors; see the top of tools/s2_tool.cpp)\n"
                "       s2_tool test list | all | <name>             (moves motors; PASS / WARN / FAIL)\n"
                "  --id 1,2  --q state|temp|nomode|power  --type float|int32|int16  --max-id 126\n"
@@ -415,7 +419,6 @@ constexpr double kCapVolt = 1.0;       // V (2026-12-01: 0.5 V from standstill a
 constexpr double kCapDeltaDeg = 36.0;  // deg, modes with a speed limit
 constexpr double kCapKp = 20.0;
 constexpr double kCapKd = 2.0;
-constexpr double kCapTravelDeg = 90.0;
 constexpr double kCapMaxVel = 1.0;     // turns / s, the safety threshold itself
 constexpr double kCapDuration = 30.0;  // s
 constexpr double kCapSilence = 2.0;    // s
@@ -467,7 +470,7 @@ int cmd_case(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   opt.type = t;
   opt.rate = a.num("rate", 1000);
   opt.duration = a.num("duration", 2);
-  opt.max_travel = a.num("max-travel-deg", 30) / 360;
+  opt.max_travel = a.has("max-travel-deg") ? a.num("max-travel-deg", 0) / 360 : INFINITY;  // default: no travel limit
   opt.max_vel = a.num("max-vel", 0.3);
   opt.max_stale_ticks = static_cast<int>(a.num("max-stale", 20));
   opt.brake_s = a.num("brake", 0.5);
@@ -481,7 +484,7 @@ int cmd_case(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   }
   if (opt.duration <= 0 || opt.duration > kCapDuration) throw std::runtime_error("--duration must be in (0, 30] s");
   if (opt.rate < 10 || opt.rate > 1000) throw std::runtime_error("--rate must be 10..1000 Hz");
-  if (opt.max_travel <= 0 || 360 * opt.max_travel > kCapTravelDeg) throw std::runtime_error("--max-travel-deg must be in (0, 90]");
+  if (!(opt.max_travel > 0)) throw std::runtime_error("--max-travel-deg must be > 0");
   if (opt.max_vel <= 0 || opt.max_vel > kCapMaxVel) throw std::runtime_error("--max-vel must be in (0, 1] r/s");
   if (opt.silence_s < 0 || opt.silence_s > kCapSilence) throw std::runtime_error("--silence must be 0..2 s");
   if (opt.silence_s > 0 && name != "velocity" && name != "vel-acc") {
@@ -491,16 +494,7 @@ int cmd_case(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   CommandFn fn;
   std::string desc;
   std::shared_ptr<TrackStats> track;  // set by the track case
-  char b[256];
-  auto deg_check = [&](const std::vector<double>& d, double limit) {
-    cap(d, limit, "delta-deg");
-    for (double x : d) {
-      if (std::fabs(x) / 360 >= opt.max_travel) {
-        throw std::runtime_error("--delta-deg " + std::to_string(x) + " is not inside --max-travel-deg " +
-                                 std::to_string(360 * opt.max_travel));
-      }
-    }
-  };
+  auto deg_check = [&](const std::vector<double>& d, double limit) { cap(d, limit, "delta-deg"); };
   if (name == "brake") {
     fn = [t](size_t, double, const MotorState&, const MotorState&) { return brake(t); };
     desc = "brake (0x18)";
@@ -514,12 +508,6 @@ int cmd_case(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
     cap(v, kCapVel, "vel");
     for (double x : v) {
       if (std::fabs(x) >= opt.max_vel) throw std::runtime_error("--vel must be below --max-vel");
-      if (std::fabs(x) * (opt.duration + opt.silence_s) >= opt.max_travel) {
-        std::snprintf(b, sizeof(b), "--vel %.3f for %.1f s (+ %.1f s silence) = %.1f deg would leave --max-travel-deg %.1f",
-                      x, opt.duration, opt.silence_s, 360 * std::fabs(x) * (opt.duration + opt.silence_s),
-                      360 * opt.max_travel);
-        throw std::runtime_error(b);
-      }
     }
     if (name == "velocity") {
       fn = [t, v](size_t i, double, const MotorState&, const MotorState&) { return velocity(t, v[i]); };
@@ -704,8 +692,10 @@ int cmd_case(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   std::string report;
   std::string id_list;
   for (int id : ids) id_list += " " + std::to_string(id);
-  say(report, "case %s on ID%s  |  %s, %.0f Hz, %.1f s, max travel %.1f deg, max vel %.2f r/s%s\n", desc.c_str(),
-      id_list.c_str(), type_name(t), opt.rate, opt.duration, 360 * opt.max_travel, opt.max_vel,
+  const std::string travel = std::isfinite(opt.max_travel) ? "max travel " + std::to_string(360 * opt.max_travel).substr(0, 5) + " deg"
+                                                             : std::string("no travel limit");
+  say(report, "case %s on ID%s  |  %s, %.0f Hz, %.1f s, %s, max vel %.2f r/s%s\n", desc.c_str(), id_list.c_str(), type_name(t),
+      opt.rate, opt.duration, travel.c_str(), opt.max_vel,
       opt.silence_s > 0 ? (", then " + std::to_string(opt.silence_s).substr(0, 3) + " s silence").c_str() : "");
   const std::string header = report;
 
@@ -744,6 +734,9 @@ int cmd_case(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
     }
   }
   cli::install_ctrl_c();
+  const auto live = out::live(a, a.str("zero-file", default_zero_file()), "case " + name,
+                              {header.substr(0, header.size() - 1)});  // before make_realtime
+  opt.observer = live.get();
   if (!a.has("no-rt")) cli::make_realtime(opt.rate);
   const RunReport r = run_pipelined(*c.bus, motors, fn, opt);
   say_str(report, format_motion_report(r));
@@ -772,8 +765,8 @@ int cmd_case(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
                 r.link_grade());
   say(report, "%s\n", result);
   if (!a.has("no-plot")) {
-    out::save(out::new_dir("case-" + name), "", r, a.str("zero-file", default_zero_file()), "case " + name, {header.substr(0, header.size() - 1), result},
-              report);
+    out::note_plot(live.get(), out::save(out::new_dir("case-" + name), "", r, a.str("zero-file", default_zero_file()), "case " + name,
+                                         {header.substr(0, header.size() - 1), result}, report));
   }
   const bool ok = r.stop == RunReport::Stop::Done && std::string(r.link_grade()) == "PASS";
   return ok ? 0 : 1;
@@ -814,13 +807,13 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   const std::string mname = to_string(*mode);
   const size_t n = ids.size();
   const std::vector<std::string> keys = {"rate", "duration", "profile", "amp", "freq", "center", "ramp", "safe-vel",
-                                         "max-start-deg", "brake", "kp", "kd", "ff-tqe", "vel-max", "acc", "lead-ms",
+                                         "brake", "kp", "kd", "ff-tqe", "vel-max", "acc", "lead-ms",
                                          "max-tqe", "damping", "gain-ramp", "limit-zone"};
   const ControlConfig file =
       ControlConfig::load(a.str("control-config", std::string(HTS2_SOURCE_DIR) + "/config/control.conf"), keys);
   const std::map<std::string, std::string> builtin = {
       {"rate", "1000"}, {"duration", "10"}, {"profile", "hold"}, {"amp", "0"}, {"freq", "0.5"}, {"ramp", "1"},
-      {"safe-vel", "180"}, {"max-start-deg", "10"}, {"brake", "0.5"}, {"kp", "10"}, {"kd", "0.5"}, {"ff-tqe", "0"},
+      {"safe-vel", "180"}, {"brake", "0.5"}, {"kp", "10"}, {"kd", "0.5"}, {"ff-tqe", "0"},
       {"vel-max", "90"}, {"acc", "360"}, {"lead-ms", "0.5"}, {"max-tqe", "0.3"}, {"damping", "0"}, {"gain-ramp", "1"},
       {"limit-zone", "10"}};
   // Per motor value: command line (one value or one per ID) > file > built-in.
@@ -855,7 +848,6 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   spec.rate = num("rate", 0);
   spec.duration = num("duration", 0);
   spec.safe_vel_dps = num("safe-vel", 0);
-  spec.max_start_deg = num("max-start-deg", 0);
   spec.brake_s = num("brake", 0);
   spec.stagger_us = c.cfg.stagger_us;
   spec.log_path = a.str("log");
@@ -864,7 +856,6 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   in("rate", spec.rate, 10, 1000);
   in("duration", spec.duration, 0.1, 3600);
   in("safe-vel", spec.safe_vel_dps, 1, 360);
-  in("max-start-deg", spec.max_start_deg, 0.5, 30);
   in("brake", spec.brake_s, 0, 2);
   const std::string profile = text("profile", 0);
   if (profile != "hold" && profile != "step" && profile != "sine" && profile != "square") {
@@ -965,13 +956,18 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
     say(report, "%s\n", line.c_str());
     notes.push_back(line.substr(2));
   }
-  say(report, "  safe-vel %g deg/s, max-start %g deg, config %s\n", spec.safe_vel_dps, spec.max_start_deg, file.path.c_str());
+  say(report, "  safe-vel %g deg/s, no position limits, config %s\n", spec.safe_vel_dps, file.path.c_str());
 
   cli::install_ctrl_c();
+  std::vector<std::string> live_details = notes;
+  live_details.push_back("safe-vel " + std::to_string(static_cast<int>(spec.safe_vel_dps)) + " deg/s, no position limits");
+  const auto live = out::live(a, zero_path(a), "control " + mname + ", profile " + profile, live_details);  // before make_realtime
+  spec.observer = live.get();
   if (!a.has("no-rt")) cli::make_realtime(spec.rate);
   const ControlReport R = run_control(*c.bus, motors, c.cfg, zero_path(a), spec, sp);
   if (!R.refused.empty()) {
     std::printf("REFUSED (nothing was moved): %s\n", R.refused.c_str());
+    if (live) live->set_note("REFUSED (nothing was moved): " + R.refused);
     return 1;
   }
   say_str(report, format_motion_report(*R.run) + format_control_report(spec, motors, R) + format_link_report(*R.run));
@@ -983,8 +979,8 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   say(report, "%s\n", result);
   if (!a.has("no-plot")) {
     notes.push_back(result);
-    out::save(out::new_dir("control-" + mname), "", *R.run, zero_path(a), "control " + mname + ", profile " + profile, notes,
-              report);
+    out::note_plot(live.get(), out::save(out::new_dir("control-" + mname), "", *R.run, zero_path(a),
+                                         "control " + mname + ", profile " + profile, notes, report));
   }
   return done && std::string(R.run->link_grade()) == "PASS" ? 0 : 1;
 }
@@ -1112,9 +1108,15 @@ int cmd_go_zero(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
               "%.0f Hz%s\n",
               T, o.vel_max, o.acc, 360 * o.tolerance, o.rate, o.check_limits ? "" : ", NO LIMIT CHECKS (--force)");
   cli::install_ctrl_c();
+  char plan[200];
+  std::snprintf(plan, sizeof(plan), "synchronized min-jerk move of about %.1f s, vel <= %.2f r/s, acc <= %.2f r/s^2, tolerance %.2f deg", T,
+                o.vel_max, o.acc, 360 * o.tolerance);
+  const auto live = out::live(a, path, "go-zero", {plan});  // before make_realtime
+  o.observer = live.get();
   if (!a.has("no-rt")) cli::make_realtime(o.rate);
 
   const GoZeroResult R = go_to_zero(*c.bus, motors, c.cfg, path, o);
+  if (live && !R.run) live->set_note(std::string("refused (nothing was moved): ") + to_string(R.status) + " " + R.detail);
   std::printf("result: %s%s%s   (planned %.2f s)\n", to_string(R.status), R.detail.empty() ? "" : " - ",
               R.detail.c_str(), R.planned_s);
   for (const auto& g : R.motors) {
@@ -1135,10 +1137,94 @@ int cmd_go_zero(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
       }
       std::snprintf(b, sizeof(b), "result: %s (planned %.2f s), link %s", to_string(R.status), R.planned_s, R.run->link_grade());
       notes.push_back(b);
-      out::save(out::new_dir("go-zero"), "", *R.run, path, "go-zero", notes, report);
+      out::note_plot(live.get(), out::save(out::new_dir("go-zero"), "", *R.run, path, "go-zero", notes, report));
     }
   }
   return R.status == GoZeroResult::Status::Reached ? 0 : 1;
+}
+
+// ---- live-demo: the live plot page with synthetic data (no adapter, no motors) -------------------------
+int cmd_live_demo(const cli::Args& a) {
+  const double duration = a.num("duration", 8), rate = 1000;
+  const auto live = out::live(a, "", "live-demo (synthetic data, no motors)",
+                              {"MIT 0x21 sine: ID 1 +-15 deg, ID 2 +-10 deg, 0.5 Hz; kp 50 Nm/turn, kd 1 Nm s/turn, friction feedforward"});
+  if (!live) return 1;
+  cli::install_ctrl_c();
+  RunInfo info;
+  info.rate = rate;
+  info.duration = duration;
+  info.ids = {1, 2};
+  MotorState s0;
+  s0.position = 0.0;
+  s0.velocity = 0.0;
+  s0.torque = 0.0;
+  info.start = {s0, s0};
+  live->on_begin(info);
+  RunReport rep;
+  rep.rate = rate;
+  rep.motors.resize(2);
+  rep.motors[0].id = 1;
+  rep.motors[1].id = 2;
+  std::mt19937 rng(1);
+  std::normal_distribution<double> noise(0, 1);
+  const auto t0 = std::chrono::steady_clock::now();
+  const double kPi = 3.14159265358979;
+  auto at = [&](double t) { return t0 + std::chrono::microseconds(static_cast<long long>(t * 1e6)); };
+  double t = 0;
+  for (uint64_t k = 0;; k++) {
+    t = k / rate;
+    if (t >= duration || cli::g_stop) break;
+    std::this_thread::sleep_until(at(t));
+    for (size_t i = 0; i < 2; i++) {
+      const double amp = (i ? 10.0 : 15.0) / 360, w = 2 * kPi * 0.5, ramp = std::min(t / 1.0, 1.0);
+      CommandValues c;
+      c.mode = 0x21;  // MIT: kp 50 Nm/turn, kd 1 Nm s/turn + friction feedforward
+      c.kp = 50;
+      c.kd = 1;
+      c.pos = ramp * amp * std::sin(w * t);
+      c.vel = ramp * amp * w * std::cos(w * t);
+      c.tqe = (i ? 0.18 : 0.09) * (c.vel > 0 ? 1 : -1);
+      live->on_tx(i, t, Phase::Run, c);
+      rep.motors[i].sent++;
+      rep.motors[i].sent_run++;
+      MotorState s;
+      s.position = c.pos - 0.002 * (i ? 1.5 : 1.0) * c.vel / (amp * w + 1e-9) * amp + 1e-5 * noise(rng);
+      s.velocity = c.vel + 0.0003 * noise(rng);
+      s.torque = c.kp * (c.pos - *s.position) + c.kd * (c.vel - *s.velocity) + c.tqe + 0.005 * noise(rng);
+      live->on_rx(i, t + 0.0006 + 0.0001 * i, Phase::Run, s);
+      rep.motors[i].received++;
+      rep.motors[i].latency_us.push_back(600 + 100 * i + 30 * std::fabs(noise(rng)));
+    }
+    rep.ticks++;
+  }
+  rep.seconds = t;
+  for (int k = 0; k < 100; k++) {  // "brake"
+    const double tb = t + k / rate;
+    std::this_thread::sleep_until(at(tb));
+    for (size_t i = 0; i < 2; i++) {
+      CommandValues c;
+      c.mode = 0x18;
+      live->on_tx(i, tb, Phase::Brake, c);
+      MotorState s;
+      s.position = 0.0;
+      s.velocity = 0.0;
+      s.torque = 0.0;
+      live->on_rx(i, tb + 0.0006, Phase::Brake, s);
+    }
+  }
+  rep.status_after = "lec=7 dlec=0 err=0 warn=0 busoff=0 pexc=0 tdc=0 (demo: no adapter)";
+  rep.after = parse_can_status(rep.status_after);
+  rep.braked_to_rest = true;
+  for (auto& m : rep.motors) {
+    m.lost_run = m.sent_run - m.received;
+    m.start = m.last = s0;
+    m.final_mode = 0x01;
+    m.modes[0x21] = rep.ticks;
+    m.age[1] = m.received;
+  }
+  live->on_end(&rep, "");
+  std::printf("live-demo done (%.1f s of synthetic data)\n", t);
+  return 0;
 }
 
 }  // namespace
@@ -1167,6 +1253,7 @@ int main(int argc, char** argv) {
       for (const auto& p : Adapter::detect()) std::cout << p << "\n";
       return 0;
     }
+    if (cmd == "live-demo") return cmd_live_demo(a);
     const std::vector<std::string> known_cmds = {"status", "adapter", "scan", "version", "query", "query-all", "stop", "brake", "case",
                                                 "set-zero", "zero", "go-zero", "test", "control"};
     bool known = false;
@@ -1239,6 +1326,8 @@ int main(int argc, char** argv) {
       env.out_dir = a.str("out");
       env.stop_flag = &cli::g_stop;
       cli::install_ctrl_c();
+      const auto live = out::live(a, env.zero_path, "test " + pos[1]);  // before make_realtime
+      env.live = live.get();
       if (!a.has("no-rt")) cli::make_realtime(1000);
       return suite::run(env, pos[1]);
     }

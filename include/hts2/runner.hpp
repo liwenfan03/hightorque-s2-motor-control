@@ -7,7 +7,8 @@
 // for the exit (brake / stop): the motors sometimes miss the first frame after a mode change.
 //
 // Safety, checked every tick on the newest state; any motor -> ALL motors leave the run phase:
-//   |pos - start| > max_travel, outside the optional absolute position window, |vel| > max_vel,
+//   |pos - start| > max_travel (off by default), outside the optional absolute position window (none by
+//   default), |vel| > max_vel,
 //   fault != 0, no new reply for max_stale_ticks ticks, an "ERR" line from the adapter, Ctrl-C.
 // The run phase ends after `duration` (Stop::Done), or earlier when `until` returns true
 // (Stop::Reached; with `until` set, reaching `duration` is Stop::Timeout).
@@ -21,6 +22,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <memory>
@@ -34,11 +36,35 @@
 
 namespace hts2 {
 
+struct RunReport;
+
+// Phase of a request / reply: the run phase, then the exit (brake -> stop), or the watchdog probe.
+enum class Phase : uint8_t { Run = 0, Brake = 1, Stop = 2, Silence = 3 };
+
+struct RunInfo {
+  double rate = 0, duration = 0;
+  std::vector<uint8_t> ids;
+  std::vector<MotorState> start;  // start state of every motor (same order as ids)
+};
+
+// Watches a run while it happens (the live plot, live.hpp).  Times in s since the run phase started.
+// on_begin / on_end are called by run_pipelined outside its timed loop.  on_tx / on_rx are called INSIDE
+// the 1 kHz loop for every request and every reply: they must return within a microsecond or so and
+// never block (no locks, no allocation, no I/O).  on_end gets nullptr + the message when the run threw.
+class RunObserver {
+ public:
+  virtual ~RunObserver() = default;
+  virtual void on_begin(const RunInfo&) {}
+  virtual void on_tx(size_t /*motor*/, double /*t*/, Phase, const CommandValues&) {}
+  virtual void on_rx(size_t /*motor*/, double /*t*/, Phase, const MotorState&) {}
+  virtual void on_end(const RunReport* /*report*/, const std::string& /*error*/) {}
+};
+
 struct RunOptions {
   double rate = 1000;          // Hz
   double duration = 2;         // s of the run phase
   DataType type = DataType::Float;
-  double max_travel = 30.0 / 360;  // turns from the start position
+  double max_travel = INFINITY;  // turns from the start position; INFINITY = no travel check (2026-12-01: no position limits)
   double max_vel = 0.3;            // turns / s
   int max_stale_ticks = 20;        // ticks without a new reply from a motor -> safety stop
   double brake_s = 0.5;
@@ -53,6 +79,7 @@ struct RunOptions {
   double stagger_us = 0;
   // Checked every tick after the replies were processed (t = s since the run phase started).
   std::function<bool(double t)> until;
+  RunObserver* observer = nullptr;  // optional (live plot)
 };
 
 // Command for motor `index` at time t (s since the run phase started), given its start state and its
@@ -93,7 +120,6 @@ constexpr int kStartTicks = 10;
 
 // Everything that was sent and received, kept in memory for plots / analysis (times in s since the run
 // phase started; negative = the start-state queries are not included, so all t >= ~0).
-enum class Phase : uint8_t { Run = 0, Brake = 1, Stop = 2, Silence = 3 };
 struct TraceRx {
   double t;
   Phase phase;

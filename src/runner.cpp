@@ -137,7 +137,9 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
   double run_start_us = 0;  // set when the run phase starts
   uint64_t tick = 0;
   const char* phase = "run";
+  Phase phase_e = Phase::Run;  // the same, for the observer
   bool run_phase = true;
+  RunObserver* const obs = opt.observer;
 
   auto process = [&](std::vector<CanFrame>& rx) {
     for (const auto& f : rx) {
@@ -150,6 +152,7 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
       MotorState s;
       if (!parse_reply(f.id, f.data, s) || !s.position) continue;
       rows.push_back({i, reply, phase, s});
+      if (obs) obs->on_rx(i, (rx_us[i].back() - run_start_us) * 1e-6, phase_e, s);
       st.last = s;
       st.max_gap_ticks = std::max(st.max_gap_ticks, tick - last_reply_tick[i]);
       last_reply_tick[i] = tick;
@@ -190,6 +193,7 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
       sent_us[i].push_back(us(t));
       sent_in_run[i].push_back(run_phase);
       sent_cmd[i].push_back(decode_command(cmds[i]));
+      if (obs) obs->on_tx(i, (sent_us[i].back() - run_start_us) * 1e-6, phase_e, sent_cmd[i].back());
     };
     if (opt.stagger_us <= 0 || motors.size() == 1) {
       bus.write_frames(frames);
@@ -295,6 +299,7 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
   auto brake_then_stop = [&](Clock::time_point from) {
     run_phase = false;
     phase = "brake";
+    phase_e = Phase::Brake;
     auto due = from;
     const auto brake_end = from + std::chrono::microseconds(static_cast<long long>(opt.brake_s * 1e6));
     const uint64_t brake_start_tick = tick;
@@ -313,6 +318,7 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
       due += period;
     }
     phase = "stop";
+    phase_e = Phase::Stop;
     for (int k = 0; k < 5; k++) {
       wait_until(due);
       send(all(&hts2::stop));
@@ -337,6 +343,17 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
       }
     }
   };
+
+  if (obs) {
+    RunInfo info;
+    info.rate = opt.rate;
+    info.duration = opt.duration;
+    for (size_t i = 0; i < motors.size(); i++) {
+      info.ids.push_back(motors[i]->id());
+      info.start.push_back(r.motors[i].start);
+    }
+    obs->on_begin(info);
+  }
 
   try {
     const auto start = Clock::now() + std::chrono::milliseconds(2);
@@ -417,6 +434,7 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
       // Watchdog probe: send nothing, then look where the motors are.
       run_phase = false;
       phase = "silence";
+      phase_e = Phase::Silence;
       const auto drain_end = Clock::now() + std::chrono::milliseconds(20);
       while (Clock::now() < drain_end) {
         if (bus.wait_frames(rx, drain_end)) process(rx);
@@ -461,6 +479,16 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
     } catch (...) {
     }
     if (log) std::fclose(log);
+    if (obs) {
+      std::string what = "unknown error";
+      try {
+        throw;
+      } catch (const std::exception& e) {
+        what = e.what();
+      } catch (...) {
+      }
+      obs->on_end(nullptr, what);
+    }
     throw;
   }
 
@@ -469,6 +497,7 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
   r.adapter_errors = bus.adapter_errors() - err0;
   bus.bus_off(&r.status_after);
   r.after = parse_can_status(r.status_after);
+  if (obs) obs->on_end(&r, "");
   return r;
 }
 

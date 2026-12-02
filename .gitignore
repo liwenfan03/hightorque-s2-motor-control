@@ -4,3 +4,4 @@ build/
 trace*.txt
 .DS_Store
 logs/
+__pycache__/

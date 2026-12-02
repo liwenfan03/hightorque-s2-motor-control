@@ -9,7 +9,7 @@
 //           or exit (WARN), adapter ERR / CAN errors (FAIL), age 1 share, longest reply gap, late sends
 //   safety  stop reason, faults, final mode stop                     (a FAIL here stops `test all`)
 //   motion  per test, e.g. end error of a position move, torque = kp x error, tracking rms
-// With a stored zero (set-zero), every test first checks that each joint is within +-30 deg of it.
+// No position limits (2026-12-01): the tests start wherever the joints are (no +-30 deg check, no max travel).
 #pragma once
 
 #include <atomic>
@@ -19,6 +19,7 @@
 
 #include "hts2/adapter.hpp"
 #include "hts2/config.hpp"
+#include "hts2/live.hpp"
 #include "hts2/protocol.hpp"
 
 namespace suite {
@@ -32,6 +33,7 @@ struct Env {
   std::string zero_path;
   std::string out_dir;  // "" = <source>/logs/test_<date>_<time>
   const std::atomic<bool>* stop_flag = nullptr;
+  hts2::LivePlot* live = nullptr;  // optional: every test shows up on the live page
 };
 
 // which = "list", "all" or a test name.  Returns 0 if every verdict is PASS / WARN, 1 otherwise.

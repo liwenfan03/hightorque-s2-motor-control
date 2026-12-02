@@ -627,11 +627,16 @@ int run(Env& env, const std::string& which) {
     Result res;
     res.name = t->name;
     out(fmt("=== test %s: %s\n", t->name.c_str(), t->what.c_str()));
+    if (env.live) {
+      env.live->set_title(fmt("test %s (%zu / %zu)", t->name.c_str(), results.size() + 1, todo.size()));
+      env.live->set_details({t->what});
+    }
     try {
       if (t->name == "go-zero") {
         GoZeroOptions o;
         o.type = env.type;
         o.stop_flag = env.stop_flag;
+        o.observer = env.live;
         const GoZeroResult R = go_to_zero(*env.bus, motors, *env.cfg, env.zero_path, o);
         if (!R.run) {
           res.checks.push_back({Grade::Fail, "setup", std::string("refused: ") + to_string(R.status) + " " + R.detail});
@@ -648,36 +653,23 @@ int run(Env& env, const std::string& which) {
             key += fmt("%s%+.3f deg", key.empty() ? "" : " / ", e);
           }
           res.key = "final " + key;
-          out::save(dir, "go-zero", *R.run, env.zero_path, "test go-zero", {t->what}, format_motion_report(*R.run) + format_link_report(*R.run),
-                    true);
+          out::note_plot(env.live, out::save(dir, "go-zero", *R.run, env.zero_path, "test go-zero", {t->what},
+                                             format_motion_report(*R.run) + format_link_report(*R.run), true));
         }
       } else {
-        // Joints must be near the stored zero (the tests move up to +-20 deg from where they start).
-        bool have_zero = true;
-        for (size_t i = 0; i < motors.size(); i++) {
-          const auto z = load_zero(env.zero_path, motors[i]->id());
-          if (!z) {
-            have_zero = false;
-            continue;
-          }
-          const auto q = motors[i]->query(env.type, Query::State);
-          if (!q || !q->state.position) throw std::runtime_error(fmt("ID %u: no reply", motors[i]->id()));
-          const double off = wrap_turns(*q->state.position - z->position) / kDeg;
-          if (std::fabs(off) > 30) {
-            res.checks.push_back({Grade::Fail, "safety", fmt("ID %u is %+.1f deg from its zero (> 30): run `s2_tool go-zero` first", motors[i]->id(), off),
-                                  true});
-          }
-        }
-        if (!have_zero) res.checks.push_back({Grade::Warn, "setup", "no zero stored: start position not checked (run set-zero)"});
-        if (!res.safety_fail()) {
+        // No start-position check (no position limits, user 2026-12-01): the tests move up to +-20 deg
+        // from wherever the joints are.
+        {
           RunOptions opt;
           opt.rate = 1000;
           opt.duration = t->duration;
           opt.type = env.type;
           opt.stagger_us = motors.size() > 1 ? env.cfg->stagger_us : 0;
           opt.stop_flag = env.stop_flag;
+          opt.observer = env.live;
           const RunReport r = run_pipelined(*env.bus, motors, t->make(ctx), opt);
-          out::save(dir, t->name, r, env.zero_path, "test " + t->name, {t->what}, format_motion_report(r) + format_link_report(r), true);
+          out::note_plot(env.live, out::save(dir, t->name, r, env.zero_path, "test " + t->name, {t->what},
+                                             format_motion_report(r) + format_link_report(r), true));
           link_checks(r, res);
           safety_checks(r, res, false);
           if (r.stop == RunReport::Stop::Done && r.trace) {

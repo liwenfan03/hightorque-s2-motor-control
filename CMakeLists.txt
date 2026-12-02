@@ -14,9 +14,11 @@ add_library(hts2
   src/config.cpp
   src/motor.cpp
   src/runner.cpp
-  src/zero.cpp src/pairing.cpp src/control.cpp src/plot.cpp
+  src/zero.cpp src/pairing.cpp src/control.cpp src/plot.cpp src/live.cpp
 )
+find_package(Threads REQUIRED)
 target_include_directories(hts2 PUBLIC include)
+target_link_libraries(hts2 PUBLIC Threads::Threads)  # live plot server thread
 target_compile_options(hts2 PRIVATE -Wall -Wextra)
 
 foreach(tool s2_tool bus_test)
@@ -27,7 +29,6 @@ foreach(tool s2_tool bus_test)
 endforeach()
 target_sources(s2_tool PRIVATE tools/test_suite.cpp)
 
-find_package(Threads REQUIRED)
 enable_testing()
 add_executable(protocol_test tests/protocol_test.cpp)
 target_link_libraries(protocol_test PRIVATE hts2 Threads::Threads)

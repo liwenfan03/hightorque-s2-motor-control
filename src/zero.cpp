@@ -295,11 +295,12 @@ GoZeroResult go_to_zero(Adapter& bus, const std::vector<Motor*>& motors, const C
   ro.rate = opt.rate;
   ro.type = opt.type;
   ro.duration = T + opt.timeout_s;
-  ro.max_travel = max_dist + opt.correction_max + 0.02;
+  // no max_travel: no position limits (user, 2026-12-01); the speed check stays
   ro.max_vel = 1.5 * opt.vel_max + 0.1;
   ro.brake_s = opt.brake_s;
   ro.log_path = opt.log_path;
   ro.stop_flag = opt.stop_flag;
+  ro.observer = opt.observer;
   ro.stagger_us = motors.size() > 1 ? cfg.stagger_us : 0;
   for (size_t i = 0; i < n; i++) {
     if (lims[i]) {
