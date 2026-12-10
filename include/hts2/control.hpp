@@ -5,7 +5,8 @@
 //   velocity   0x1E velocity + acceleration: host acceleration ramp, braking before the joint limits.
 //   torque     0x1B: host clamp (max-tqe), optional damping, outward torque faded out near the limits.
 //   impedance  MIT 0x21: kp / kd around the setpoint (ramped in over gain-ramp seconds).
-//              The MIT frame has NO torque limit: the motor gives kp x error.  Guards: kp cap, gain ramp.
+//              The MIT frame has NO torque limit: the motor gives kp x error.  Guards: kp cap, gain ramp,
+//              guard_tqe (host-side torque check every tick, 2026-12-09).
 //              No position limits (user, 2026-12-01): no travel / start-distance check; joint limits only
 //              if config [limits] has an entry (none now).
 //
@@ -55,6 +56,8 @@ struct MotorControlParams {
   double damping = 0;       // torque: Nm*s/turn, minus damping x velocity
   double gain_ramp_s = 1;   // impedance: kp / kd from 0 to full
   double limit_zone_deg = 10;  // torque: outward torque fades to 0 over this zone before a limit
+  double guard_tqe = INFINITY; // position / impedance: stop when |torque| (reported, or what the MIT command
+                               // implies) exceeds this, Nm (runner max_tqe; 2026-12-09)
 };
 
 struct ControlSpec {

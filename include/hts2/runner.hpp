@@ -8,7 +8,7 @@
 //
 // Safety, checked every tick on the newest state; any motor -> ALL motors leave the run phase:
 //   |pos - start| > max_travel (off by default), outside the optional absolute position window (none by
-//   default), |vel| > max_vel,
+//   default), |vel| > max_vel, |torque| > max_tqe (reported, or implied by an MIT command; off by default),
 //   fault != 0, no new reply for max_stale_ticks ticks, an "ERR" line from the adapter, Ctrl-C.
 // The run phase ends after `duration` (Stop::Done), or earlier when `until` returns true
 // (Stop::Reached; with `until` set, reaching `duration` is Stop::Timeout).
@@ -79,6 +79,11 @@ struct RunOptions {
   double stagger_us = 0;
   // Checked every tick after the replies were processed (t = s since the run phase started).
   std::function<bool(double t)> until;
+  // Per motor |torque| limit in Nm (empty = off; INFINITY = off for that motor), 2026-12-09.  Checked every
+  // tick on the reported torque, and before sending on the torque an MIT (0x21) command implies at the newest
+  // state: kp (p_ref - p) + kd (v_ref - v) + tqe.  The MIT frame itself has no torque limit, so with a large
+  // kp a small error already gives a large torque.  Exceeded -> Stop::Torque (the command is not sent).
+  std::vector<double> max_tqe;
   RunObserver* observer = nullptr;  // optional (live plot)
 };
 
@@ -146,7 +151,7 @@ struct RunTrace {
 };
 
 struct RunReport {
-  enum class Stop { Done, Reached, Timeout, Interrupted, Travel, Limits, Speed, Fault, Stale, AdapterError };
+  enum class Stop { Done, Reached, Timeout, Interrupted, Travel, Limits, Speed, Fault, Stale, AdapterError, Torque };
   Stop stop = Stop::Done;
   std::string stop_detail;
   double rate = 0;

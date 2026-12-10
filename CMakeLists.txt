@@ -14,7 +14,7 @@ add_library(hts2
   src/config.cpp
   src/motor.cpp
   src/runner.cpp
-  src/zero.cpp src/pairing.cpp src/control.cpp src/plot.cpp src/live.cpp
+  src/zero.cpp src/pairing.cpp src/control.cpp src/plot.cpp src/live.cpp src/sweep.cpp
 )
 find_package(Threads REQUIRED)
 target_include_directories(hts2 PUBLIC include)
@@ -35,3 +35,7 @@ target_link_libraries(protocol_test PRIVATE hts2 Threads::Threads)
 target_compile_options(protocol_test PRIVATE -Wall -Wextra)
 target_compile_definitions(protocol_test PRIVATE HTS2_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME protocol_test COMMAND protocol_test)
+add_executable(sweep_test tests/sweep_test.cpp)
+target_link_libraries(sweep_test PRIVATE hts2 Threads::Threads)
+target_compile_options(sweep_test PRIVATE -Wall -Wextra)
+add_test(NAME sweep_test COMMAND sweep_test)

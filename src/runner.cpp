@@ -36,6 +36,7 @@ const char* stop_name(RunReport::Stop s) {
     case RunReport::Stop::Fault: return "SAFETY: motor fault";
     case RunReport::Stop::Stale: return "SAFETY: no reply";
     case RunReport::Stop::AdapterError: return "SAFETY: adapter error";
+    case RunReport::Stop::Torque: return "SAFETY: torque";
   }
   return "?";
 }
@@ -401,6 +402,10 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
           r.stop = RunReport::Stop::Speed;
           std::snprintf(b, sizeof(b), "ID %u at %.3f turns/s (limit %.3f)", st.id, *s.velocity, opt.max_vel);
           stop = true;
+        } else if (i < opt.max_tqe.size() && s.torque && std::fabs(*s.torque) > opt.max_tqe[i]) {
+          r.stop = RunReport::Stop::Torque;
+          std::snprintf(b, sizeof(b), "ID %u reports %.2f Nm (limit %.2f)", st.id, *s.torque, opt.max_tqe[i]);
+          stop = true;
         } else if (tick - last_reply_tick[i] > static_cast<uint64_t>(opt.max_stale_ticks)) {
           r.stop = RunReport::Stop::Stale;
           std::snprintf(b, sizeof(b), "ID %u: no reply for %llu ticks", st.id,
@@ -421,6 +426,23 @@ RunReport run_pipelined(Adapter& bus, std::vector<Motor*> motors, const CommandF
       const double t = std::chrono::duration<double>(due - start).count();
       std::vector<Command> cmds;
       for (size_t i = 0; i < motors.size(); i++) cmds.push_back(command(i, t, r.motors[i].start, r.motors[i].last));
+      // Torque an MIT command would give at the newest state (the frame has no torque limit of its own).
+      for (size_t i = 0; i < cmds.size() && i < opt.max_tqe.size() && !stop; i++) {
+        const MotorState& s = r.motors[i].last;
+        if (!std::isfinite(opt.max_tqe[i]) || !s.position || !s.velocity) continue;
+        const CommandValues v = decode_command(cmds[i]);
+        if (v.mode != static_cast<uint8_t>(Mode::Mit)) continue;
+        const double tau = v.kp * (v.pos - *s.position) + v.kd * (v.vel - *s.velocity) + (std::isnan(v.tqe) ? 0.0 : v.tqe);
+        if (std::fabs(tau) > opt.max_tqe[i]) {
+          char b[160];
+          std::snprintf(b, sizeof(b), "ID %u: the MIT command would give %.2f Nm (limit %.2f); not sent", r.motors[i].id, tau,
+                        opt.max_tqe[i]);
+          r.stop = RunReport::Stop::Torque;
+          r.stop_detail = b;
+          stop = true;
+        }
+      }
+      if (stop) break;
       send(cmds);
       r.ticks++;
     }

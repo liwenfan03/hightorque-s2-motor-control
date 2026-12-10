@@ -43,12 +43,33 @@
 //                     shows whether the motor has a command watchdog
 //        --log FILE (CSV of every reply)  --no-rt (real-time thread is on by default)
 //
-//   s2_tool control --mode position|velocity|torque|impedance --id 1[,2] [--profile hold|step|sine|square]
+//   s2_tool control --mode position|velocity|torque|impedance --id 1[,2] [--profile hold|step|sine|square|file]
 //                   [--amp A] [--freq F] [--center DEG] [--duration S] [mode parameters] [--log FILE]
+//        --profile file --file CSV (position / impedance): replay a trajectory.  CSV: '#' comments, one header
+//        line, then rows "t_s, pos_deg, vel_dps" with one pos / vel pair per motor in --id order (deg from the
+//        zero); linear interpolation, first row before t = 0, last position (vel 0) after the end; --duration
+//        defaults to the last t + 0.5 s.  |pos| <= 90 deg, |vel| <= 180 deg/s.  Refused unless every joint is within
+//        3 deg of the first row (impedance has only the gain ramp to pull a joint in).
 //        MOVES THE MOTORS.  Phase 5 controls (include/hts2/control.hpp) on the 1 kHz pipelined loop.
 //        Defaults from config/control.conf (--control-config FILE); command line first.  Angles from the
 //        stored zero; amp: deg (position / impedance), deg/s (velocity), Nm (torque); --center defaults to
 //        where the joint is.  Prints the motion report, the control error and the link report.
+//        kp <= 350 Nm/turn, kd <= 12 Nm*s/turn (2026-12-09, was 50 / 2); position / impedance runs stop when
+//        |torque| > --guard-tqe (default 2 Nm; reported, or what the MIT command implies).
+//
+//   s2_tool kp-sweep --id 1|2 --kp 50,100,150,200 [--kd auto|LIST] [--inertia I] [--zeta 0.7] [--step-tqe 0.6]
+//                    [--step-deg D]
+//                    [--hold 1] [--amp-deg 5] [--freq 1] [--sine-s 3] [--gain-ramp 0.5] [--ff-tqe F]
+//                    [--guard-tqe 1.5] [--max-temp 60] [--rest 1] [--keep-going] [--center DEG] [--dry-run]
+//        MOVES THE MOTOR.  How large can kp be (include/hts2/sweep.hpp)?  One impedance run per kp level, in
+//        the order given: a step, the step back, a sine; analysis of overshoot / settle, a fit of the
+//        inertia and friction, hold noise (buzz), sine error, peak torque, temperature.  Stops at the first
+//        level that is not OK.  kd auto = damping ratio --zeta on --inertia (kg m^2; default: the arm_ctrl
+//        model, EMPTY end effector -- pass the real one with the tool mounted).  The step of each level asks
+//        for the same spring torque kp x step = --step-tqe (Nm; 0.2 .. 5 deg), or --step-deg D at every level.
+//        --dry-run prints the plan.  kp up to 1000 Nm/turn here (control: 350) to find where the joint stops being OK.
+//        Every run is guarded: |torque| (reported or implied by the MIT command) > --guard-tqe -> brake + stop.
+//        Results: logs/kp-sweep_<date>_<time>/ (summary.txt, summary.csv, one plot per level).
 //
 //   s2_tool test list | all | <name> [--id 1,2] [--out DIR]
 //        MOVES THE MOTORS.  Fixed hardware tests with a PASS / WARN / FAIL verdict (tools/test_suite.hpp);
@@ -76,10 +97,12 @@
 // Only mode-0x00 queries are sent unless a command says otherwise (stop / brake).
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <sstream>
 #include <iostream>
 #include <map>
@@ -98,6 +121,7 @@
 #include "hts2/motor.hpp"
 #include "hts2/protocol.hpp"
 #include "hts2/runner.hpp"
+#include "hts2/sweep.hpp"
 #include "hts2/zero.hpp"
 
 #ifndef HTS2_SOURCE_DIR
@@ -139,7 +163,11 @@ const std::vector<std::string> kKnownOptions = {"port", "config", "type", "brs",
                                                 "out",
                                                 // control
                                                 "mode", "profile", "amp", "center", "ramp", "vel-max", "damping", "no-plot",
-                                                "gain-ramp", "limit-zone", "safe-vel", "control-config",
+                                                "gain-ramp", "limit-zone", "safe-vel", "control-config", "guard-tqe",
+                                                "file",
+                                                // kp-sweep
+                                                "inertia", "zeta", "step-deg", "step-tqe", "hold", "sine-s", "max-temp", "rest",
+                                                "keep-going", "noise-factor", "vel-floor", "tqe-floor", "max-overshoot",
                                                 // live plot
                                                 "no-live", "live-port", "no-open", "live"};
 
@@ -147,6 +175,7 @@ void usage() {
   std::cerr << "usage: s2_tool list|status|adapter|scan|version|query|query-all|stop|brake|live-demo [options]\n"
                "       s2_tool case <name> --id 1[,2] [parameters]   (moves motors; see the top of tools/s2_tool.cpp)\n"
                "       s2_tool test list | all | <name>             (moves motors; PASS / WARN / FAIL)\n"
+               "       s2_tool control --mode ... | kp-sweep --id N --kp LIST   (moves motors; see tools/s2_tool.cpp)\n"
                "  --id 1,2  --q state|temp|nomode|power  --type float|int32|int16  --max-id 126\n"
                "  --port PATH  --config FILE  --brs  --timeout-ms 20  --debug  --dry-run  --raw\n";
 }
@@ -808,14 +837,14 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   const size_t n = ids.size();
   const std::vector<std::string> keys = {"rate", "duration", "profile", "amp", "freq", "center", "ramp", "safe-vel",
                                          "brake", "kp", "kd", "ff-tqe", "vel-max", "acc", "lead-ms",
-                                         "max-tqe", "damping", "gain-ramp", "limit-zone"};
+                                         "max-tqe", "damping", "gain-ramp", "limit-zone", "guard-tqe"};
   const ControlConfig file =
       ControlConfig::load(a.str("control-config", std::string(HTS2_SOURCE_DIR) + "/config/control.conf"), keys);
   const std::map<std::string, std::string> builtin = {
       {"rate", "1000"}, {"duration", "10"}, {"profile", "hold"}, {"amp", "0"}, {"freq", "0.5"}, {"ramp", "1"},
       {"safe-vel", "180"}, {"brake", "0.5"}, {"kp", "10"}, {"kd", "0.5"}, {"ff-tqe", "0"},
       {"vel-max", "90"}, {"acc", "360"}, {"lead-ms", "0.5"}, {"max-tqe", "0.3"}, {"damping", "0"}, {"gain-ramp", "1"},
-      {"limit-zone", "10"}};
+      {"limit-zone", "10"}, {"guard-tqe", "2"}};
   // Per motor value: command line (one value or one per ID) > file > built-in.
   auto text = [&](const std::string& key, size_t i) -> std::string {
     if (a.has(key)) {
@@ -858,10 +887,49 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
   in("safe-vel", spec.safe_vel_dps, 1, 360);
   in("brake", spec.brake_s, 0, 2);
   const std::string profile = text("profile", 0);
-  if (profile != "hold" && profile != "step" && profile != "sine" && profile != "square") {
-    throw std::runtime_error("profile must be hold | step | sine | square");
+  if (profile != "hold" && profile != "step" && profile != "sine" && profile != "square" && profile != "file") {
+    throw std::runtime_error("profile must be hold | step | sine | square | file");
   }
   const bool pos_like = *mode == ControlMode::Position || *mode == ControlMode::Impedance;
+  // --profile file: a recorded trajectory (t, then pos_deg / vel_dps per motor in --id order).
+  struct Traj {
+    std::vector<double> t;
+    std::vector<std::vector<double>> pos, vel;  // [motor][row]
+  };
+  auto traj = std::make_shared<Traj>();
+  if (profile == "file") {
+    if (!pos_like) throw std::runtime_error("--profile file needs --mode position or impedance");
+    const std::string path = a.str("file");
+    std::ifstream f(path);
+    if (path.empty() || !f) throw std::runtime_error("--profile file: cannot read --file '" + path + "'");
+    traj->pos.resize(n);
+    traj->vel.resize(n);
+    bool header = true;
+    for (std::string line; std::getline(f, line);) {
+      if (line.empty() || line[0] == '#') continue;
+      if (header) {
+        header = false;
+        continue;
+      }
+      std::vector<double> v;
+      std::stringstream ss(line);
+      for (std::string cell; std::getline(ss, cell, ',');) v.push_back(std::stod(cell));
+      if (v.size() != 1 + 2 * n) {
+        throw std::runtime_error("--file: " + std::to_string(v.size()) + " columns, need t + pos,vel for each of the " +
+                                 std::to_string(n) + " motors");
+      }
+      if (!traj->t.empty() && !(v[0] > traj->t.back())) throw std::runtime_error("--file: t must increase");
+      traj->t.push_back(v[0]);
+      for (size_t i = 0; i < n; i++) {
+        in("file pos (deg)", std::fabs(v[1 + 2 * i]), 0, 90);
+        in("file vel (deg/s)", std::fabs(v[2 + 2 * i]), 0, 180);
+        traj->pos[i].push_back(v[1 + 2 * i]);
+        traj->vel[i].push_back(v[2 + 2 * i]);
+      }
+    }
+    if (traj->t.size() < 2) throw std::runtime_error("--file: fewer than 2 rows");
+    if (!a.has("duration")) spec.duration = traj->t.back() + 0.5;
+  }
   std::vector<double> amp(n), freq(n), ramp(n);
   std::vector<std::optional<double>> center(n);
   for (size_t i = 0; i < n; i++) {
@@ -876,8 +944,10 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
     p.damping = num("damping", i);
     p.gain_ramp_s = num("gain-ramp", i);
     p.limit_zone_deg = num("limit-zone", i);
-    in("kp", p.kp, 0, 50);
-    in("kd", p.kd, 0, 2);
+    p.guard_tqe = num("guard-tqe", i);
+    in("kp", p.kp, 0, 350);
+    in("kd", p.kd, 0, 12);
+    in("guard-tqe", p.guard_tqe, 0.05, 5);
     in("ff-tqe", p.ff_tqe, 0, 0.3);
     in("vel-max", p.vel_max_dps, 1, 180);
     in("acc", p.acc_dps2, 1, 1800);
@@ -910,6 +980,22 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
     if (!z || !q || !q->state.position) continue;  // run_control refuses with the reason
     center[i] = 360 * wrap_turns(*q->state.position - z->position);
   }
+  // --profile file: the joints must already be at the first point.  Impedance pulls the joint to the reference with
+  // nothing but the gain ramp (2026-12-09: a 50 deg start error hit the 360 deg/s speed limit within 0.1 s).
+  if (profile == "file") {
+    for (size_t i = 0; i < n; i++) {
+      const auto z = load_zero(zero_path(a), motors[i]->id());
+      const auto q = motors[i]->query(c.type, Query::State);
+      if (!z || !q || !q->state.position) continue;  // run_control refuses with the reason
+      const double now = 360 * wrap_turns(*q->state.position - z->position), first = traj->pos[i].front();
+      if (std::fabs(now - first) > 3) {
+        char b[220];
+        std::snprintf(b, sizeof(b), "ID %d is at %+.1f deg but the file starts at %+.1f deg: move it there first (s2_tool go-zero)",
+                      ids[i], now, first);
+        throw std::runtime_error(b);
+      }
+    }
+  }
 
   // Profile: shape s(t) and its derivative; hold = 0 for position / impedance (stay at the center), 1 otherwise.
   auto shape = [profile, pos_like, freq, ramp](size_t i, double t, double* ds) {
@@ -923,10 +1009,27 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
     return r * std::sin(w * t);
   };
   const ControlMode m = *mode;
-  SetpointFn sp = [m, amp, center, shape](size_t i, double t) {
+  const bool from_file = profile == "file";
+  SetpointFn sp = [m, amp, center, shape, traj, from_file](size_t i, double t) {
+    Setpoint out;
+    if (from_file) {
+      const auto& T = traj->t;
+      if (t <= T.front()) {
+        out.pos_deg = traj->pos[i].front();
+        out.vel_dps = 0;
+      } else if (t >= T.back()) {
+        out.pos_deg = traj->pos[i].back();
+        out.vel_dps = 0;
+      } else {
+        const size_t k = static_cast<size_t>(std::upper_bound(T.begin(), T.end(), t) - T.begin()) - 1;
+        const double u = (t - T[k]) / (T[k + 1] - T[k]);
+        out.pos_deg = traj->pos[i][k] + u * (traj->pos[i][k + 1] - traj->pos[i][k]);
+        out.vel_dps = traj->vel[i][k] + u * (traj->vel[i][k + 1] - traj->vel[i][k]);
+      }
+      return out;
+    }
     double ds = 0;
     const double s = shape(i, t, &ds);
-    Setpoint out;
     if (m == ControlMode::Velocity) {
       out.vel_dps = amp[i] * s;
     } else if (m == ControlMode::Torque) {
@@ -953,6 +1056,7 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
     if (m == ControlMode::Velocity) std::snprintf(b, sizeof(b), ", acc %g deg/s^2", p.acc_dps2), line += b;
     if (m == ControlMode::Torque) std::snprintf(b, sizeof(b), ", max-tqe %g Nm, damping %g, limit-zone %g deg", p.max_tqe, p.damping, p.limit_zone_deg), line += b;
     if (m == ControlMode::Impedance) std::snprintf(b, sizeof(b), ", gain-ramp %g s", p.gain_ramp_s), line += b;
+    if (pos_like) std::snprintf(b, sizeof(b), ", torque guard %g Nm", p.guard_tqe), line += b;
     say(report, "%s\n", line.c_str());
     notes.push_back(line.substr(2));
   }
@@ -983,6 +1087,166 @@ int cmd_control(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
                                          "control " + mname + ", profile " + profile, notes, report));
   }
   return done && std::string(R.run->link_grade()) == "PASS" ? 0 : 1;
+}
+
+// ---- kp-sweep --------------------------------------------------------------------------------------
+// Joint inertia seen by each motor (kg m^2) in the arm_ctrl model with an EMPTY end effector
+// (robot_model.wrist_gains, 2026-12-09: links + estimated rotor inertia): ID 2 = J8 pitch (5036),
+// ID 1 = J9 roll (4530).  Only the default for kd auto; pass --inertia with the real tool mounted.
+double default_inertia(int id) { return id == 2 ? 0.0304 : id == 1 ? 0.0101 : NAN; }
+
+int cmd_kp_sweep(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
+  if (ids.size() != 1) throw std::runtime_error("kp-sweep: one motor at a time (--id 1 or --id 2)");
+  const int id = ids[0];
+  auto list = [&](const std::string& key) {
+    std::vector<double> v;
+    std::stringstream ss(a.str(key));
+    for (std::string p; std::getline(ss, p, ',');) {
+      char* end = nullptr;
+      const double x = std::strtod(p.c_str(), &end);
+      if (end == p.c_str() || *end != '\0' || !std::isfinite(x)) throw std::runtime_error("--" + key + ": not a number: '" + p + "'");
+      v.push_back(x);
+    }
+    return v;
+  };
+  auto in = [](const std::string& key, double v, double lo, double hi) {
+    if (!(v >= lo && v <= hi)) {
+      char b[160];
+      std::snprintf(b, sizeof(b), "--%s %g outside %g .. %g", key.c_str(), v, lo, hi);
+      throw std::runtime_error(b);
+    }
+  };
+  if (!a.has("kp")) throw std::runtime_error("kp-sweep needs --kp, e.g. --kp 50,100,150,200,250,300 (Nm/turn)");
+  const std::vector<double> kps = list("kp");
+  for (size_t k = 0; k < kps.size(); k++) {
+    in("kp", kps[k], 1, 1000);  // above the control cap (350): the sweep is how the real limit is found
+    if (k > 0 && kps[k] <= kps[k - 1]) throw std::runtime_error("--kp: give the levels in increasing order");
+  }
+  const double zeta = a.num("zeta", 0.7);
+  const double inertia = a.has("inertia") ? a.num("inertia", 0) : default_inertia(id);
+  in("zeta", zeta, 0.2, 1.5);
+  if (!std::isfinite(inertia)) throw std::runtime_error("no default inertia for ID " + std::to_string(id) + ": give --inertia");
+  in("inertia", inertia, 1e-4, 1.0);
+  std::vector<double> kds;
+  if (a.has("kd") && a.str("kd") != "auto") {
+    kds = list("kd");
+    if (kds.size() == 1) kds.assign(kps.size(), kds[0]);
+    if (kds.size() != kps.size()) throw std::runtime_error("--kd: one value, or one per --kp level, or auto");
+  } else {
+    for (double kp : kps) kds.push_back(kd_for(kp, inertia, zeta));
+  }
+  for (double kd : kds) in("kd", kd, 0, 12);
+
+  // Step per level: the same spring torque kp x step (--step-tqe), or a fixed --step-deg.
+  const double step_tqe = a.num("step-tqe", 0.6);
+  in("step-tqe", step_tqe, 0.05, 2);
+  if (a.has("step-deg")) in("step-deg", std::fabs(a.num("step-deg", 0)), 0.1, 5);
+  SweepSpec spec;
+  for (size_t k = 0; k < kps.size(); k++) {
+    const double from_tqe = std::clamp(step_tqe / (kps[k] / (2 * M_PI)) * 180 / M_PI, 0.2, 5.0);
+    spec.levels.push_back({kps[k], kds[k], a.has("step-deg") ? a.num("step-deg", 0) : from_tqe});
+  }
+  spec.hold_s = a.num("hold", 1.0);
+  spec.gain_ramp_s = a.num("gain-ramp", 0.5);
+  spec.sine_amp_deg = a.num("amp-deg", 5);
+  spec.sine_freq = a.num("freq", 1);
+  spec.sine_s = a.num("sine-s", 3);
+  spec.guard_tqe = a.num("guard-tqe", 1.5);
+  spec.max_temp_c = a.num("max-temp", 60);
+  spec.rest_s = a.num("rest", 1);
+  spec.safe_vel_dps = a.num("safe-vel", 360);
+  spec.brake_s = a.num("brake", 0.5);
+  spec.noise_factor = a.num("noise-factor", 3);
+  spec.vel_floor_dps = a.num("vel-floor", 2);
+  spec.tqe_floor_nm = a.num("tqe-floor", 0.03);
+  spec.max_overshoot_pct = a.num("max-overshoot", 40);
+  spec.keep_going = a.has("keep-going");
+  if (a.has("center")) spec.center_deg = a.num("center", 0);
+  in("hold", spec.hold_s, 0.5, 5);
+  in("gain-ramp", spec.gain_ramp_s, 0.1, 5);
+  in("amp-deg", spec.sine_amp_deg, 0, 15);
+  in("freq", spec.sine_freq, 0.1, 3);
+  in("sine-s", spec.sine_s, 0, 10);
+  in("sine peak speed (deg/s)", 2 * M_PI * spec.sine_freq * spec.sine_amp_deg, 0, 108);
+  in("guard-tqe", spec.guard_tqe, 0.1, 5);
+  in("max-temp", spec.max_temp_c, 30, 90);
+  in("rest", spec.rest_s, 0, 30);
+  in("safe-vel", spec.safe_vel_dps, 1, 360);
+  in("brake", spec.brake_s, 0, 2);
+  in("noise-factor", spec.noise_factor, 1, 100);
+  in("max-overshoot", spec.max_overshoot_pct, 1, 200);
+  // Friction feedforward for the sine: --ff-tqe, else config/control.conf [position.<id>] (measured 2026-12-01).
+  if (a.has("ff-tqe")) {
+    spec.ff_tqe = a.num("ff-tqe", 0);
+  } else {
+    const std::vector<std::string> keys = {"rate", "duration", "profile", "amp", "freq", "center", "ramp", "safe-vel",
+                                           "brake", "kp", "kd", "ff-tqe", "vel-max", "acc", "lead-ms",
+                                           "max-tqe", "damping", "gain-ramp", "limit-zone", "guard-tqe"};
+    const ControlConfig file =
+        ControlConfig::load(a.str("control-config", std::string(HTS2_SOURCE_DIR) + "/config/control.conf"), keys);
+    if (const auto v = file.get("ff-tqe", "position", id)) spec.ff_tqe = std::stod(*v);
+  }
+  in("ff-tqe", spec.ff_tqe, 0, 0.3);
+  spec.type = c.type;
+  spec.stagger_us = c.cfg.stagger_us;
+
+  // The plan.
+  std::string report;
+  say(report, "kp-sweep ID %d: %zu levels, %.1f s each + %.1f s rest; hold %.1f s, sine %.1f deg %.2f Hz %.1f s,\n", id,
+      spec.levels.size(), spec.duration(), spec.rest_s, spec.hold_s, spec.sine_amp_deg, spec.sine_freq, spec.sine_s);
+  say(report, "  ff %.2f Nm, torque guard %.2f Nm, max temp %.0f C, inertia %.4f kg m^2%s, zeta %.2f%s\n", spec.ff_tqe,
+      spec.guard_tqe, spec.max_temp_c, inertia, a.has("inertia") ? "" : " (default: arm_ctrl model, EMPTY end effector)", zeta,
+      a.has("kd") && a.str("kd") != "auto" ? " (kd given)" : " (kd auto)");
+  say(report, "      kp (Nm/turn = Nm/rad)       kd     zeta  f_n (Hz)   step   step torque  sine torque (est.)\n");
+  bool over_guard = false;
+  for (const auto& L : spec.levels) {
+    const double kp_rad = L.kp / (2 * M_PI), kd_rad = L.kd / (2 * M_PI);
+    const double z = kd_rad / (2 * std::sqrt(kp_rad * inertia));
+    const double lv_tqe = kp_rad * L.step_deg * M_PI / 180;
+    const double w = 2 * M_PI * spec.sine_freq, A = spec.sine_amp_deg * M_PI / 180;
+    const double sine_tqe = inertia * A * w * w + spec.ff_tqe;  // feedforward velocity: the spring only carries I a
+    say(report, "    %7.1f = %6.2f        %7.2f   %5.2f   %7.2f   %5.2f deg  %5.2f Nm    %7.2f Nm%s\n", L.kp, kp_rad, L.kd, z,
+        natural_hz(L.kp, inertia), L.step_deg, lv_tqe, sine_tqe, lv_tqe > spec.guard_tqe ? "   <- step torque above the guard" : "");
+    over_guard = over_guard || lv_tqe > spec.guard_tqe;
+  }
+  const double total = spec.levels.size() * (spec.duration() + spec.rest_s + spec.brake_s + 0.5);
+  say(report, "  total about %.0f s; stops at the first level that is not OK%s\n", total, spec.keep_going ? " (--keep-going: no)" : "");
+  if (over_guard) {
+    say(report, "  WARNING: at the marked levels the step alone needs more torque than --guard-tqe: the guard will stop the run\n"
+                "           (lower --step-deg or raise --guard-tqe)\n");
+  }
+  if (c.dry) return 0;
+
+  auto ms = make_motors(c, ids);
+  if (!verify_all(ms)) return 1;
+  Motor& motor = *ms[0];
+  cli::install_ctrl_c();
+  spec.stop_flag = &cli::g_stop;
+  const std::string dir = out::new_dir("kp-sweep");
+  const auto live = out::live(a, zero_path(a), "kp-sweep ID " + std::to_string(id));  // before make_realtime
+  spec.observer = live.get();
+  const bool plots = !a.has("no-plot");
+  spec.on_level = [&](size_t k, const ControlReport& C) {
+    const auto& L = spec.levels[k];
+    char name[32], title[96];
+    std::snprintf(name, sizeof(name), "kp%03.0f", L.kp);
+    std::snprintf(title, sizeof(title), "kp-sweep ID %d: kp %.1f Nm/turn, kd %.2f Nm*s/turn", id, L.kp, L.kd);
+    std::printf("level %zu/%zu: kp %.1f, kd %.2f -> run %s (%.1f s)\n", k + 1, spec.levels.size(), L.kp, L.kd,
+                stop_name(C.run->stop), C.run->seconds);
+    if (plots) out::note_plot(live.get(), out::save(dir, name, *C.run, zero_path(a), title, {title}, "", true));
+  };
+  if (!a.has("no-rt")) cli::make_realtime(spec.rate);
+  const SweepReport R = run_kp_sweep(*c.bus, motor, c.cfg, zero_path(a), spec);
+  if (!R.refused.empty()) {
+    std::printf("REFUSED (nothing was moved): %s\n", R.refused.c_str());
+    return 1;
+  }
+  say_str(report, format_sweep_report(spec, R, static_cast<uint8_t>(id)));
+  cli::prepare_log(dir + "/summary.txt");
+  std::ofstream(dir + "/summary.txt") << report;
+  std::ofstream(dir + "/summary.csv") << sweep_csv(R);
+  std::printf("results: %s\n", dir.c_str());
+  return R.best >= 0 ? 0 : 1;
 }
 
 int cmd_set_zero(Ctx& c, const cli::Args& a, const std::vector<int>& ids) {
@@ -1255,7 +1519,7 @@ int main(int argc, char** argv) {
     }
     if (cmd == "live-demo") return cmd_live_demo(a);
     const std::vector<std::string> known_cmds = {"status", "adapter", "scan", "version", "query", "query-all", "stop", "brake", "case",
-                                                "set-zero", "zero", "go-zero", "test", "control"};
+                                                "set-zero", "zero", "go-zero", "test", "control", "kp-sweep"};
     bool known = false;
     for (const auto& k : known_cmds) known = known || k == cmd;
     if (!known) {
@@ -1314,6 +1578,7 @@ int main(int argc, char** argv) {
     if (cmd == "zero") return cmd_zero(c, a, ids);
     if (cmd == "go-zero") return cmd_go_zero(c, a, ids);
     if (cmd == "control") return cmd_control(c, a, ids);
+    if (cmd == "kp-sweep") return cmd_kp_sweep(c, a, ids);
     if (cmd == "test") {
       if (c.dry) throw std::runtime_error("test has no --dry-run");
       suite::Env env;

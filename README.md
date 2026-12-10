@@ -13,7 +13,7 @@
 | 2 | 只读工具 `s2_tool`：scan / version / query / query-all，stop / brake（带身份检查） | ✅ 硬件验证通过（2026-11-30）：两个电机都找到，身份 OK，所有回复格式和代码一致，stop 正常；0x0F 不支持 |
 | 3 | 采样点和带宽测试（`bus_test`，只发查询帧） | ✅ 2026-11-30：20 组采样点全部 0 丢包 → 默认 80.0% / 76.5% + BRS（启动时写 RAM）；**1 kHz 流水线 60 s 两个电机 0 丢包**，延迟 p50 1.1 / 1.8 ms |
 | 4 | 逐个测厂家的 case：`s2_tool case`（1 kHz 流水线，每个 tick 都做安全检查，结束时先 brake 再 stop，并打印运动报告和通信报告） | ✅ 2026-12-01：**所有 case 都在两个电机上一起跑通**（结果见 [docs/protocol_notes.md](docs/protocol_notes.md)）。换成 mjbots fdcanusb 后，**两个电机 × MIT float 1 kHz 30 s：0 丢包**，延迟 p50 0.65 / 0.62 ms，age 1 = 100%（见下面的 adapter 一节）。set-zero / go-zero 还没在硬件上测 |
-| 5 | 控制循环和 1 kHz 流水线（position / velocity / torque / impedance），零点，限位 | 进行中（2026-12-01）：`s2_tool control` 和 `run_control()` 已写好，离线测试通过，等待硬件验证 |
+| 5 | 控制循环和 1 kHz 流水线（position / velocity / torque / impedance），零点，限位 | 进行中（2026-12-01）：`s2_tool control` 和 `run_control()` 已写好，离线测试通过，等待硬件验证。2026-12-09：kp / kd 上限放开到 350 / 12，加了主机端力矩保护 `guard-tqe`，加了 `s2_tool kp-sweep`（模拟电机上离线测试通过，等待硬件） |
 | 6 | 一拖多、周期返回 | — |
 
 ## adapter
@@ -45,6 +45,7 @@
 cmake -S . -B build
 cmake --build build -j
 ./build/protocol_test
+./build/sweep_test
 ```
 
 ## s2_tool（阶段 2）
@@ -139,16 +140,45 @@ cmake --build build -j
 | position | MIT 0x21 | 按 vel-max / acc 整形出参考位置和参考速度（速度前馈），加摩擦前馈，参考提前 0.5 ms |
 | velocity | 0x1E | 主机端加速度斜坡；在限位前 1° 刹停 |
 | torque | 0x1B | 限幅 max-tqe，可选阻尼 damping，在限位前 limit-zone 度内逐渐取消朝外的力矩 |
-| impedance | MIT 0x21 | kp / kd 围绕参考点，在 gain-ramp 秒内从 0 加到设定值；MIT 帧没有力矩上限，输出力矩 = kp × 误差 |
+| impedance | MIT 0x21 | kp / kd 围绕参考点，在 gain-ramp 秒内从 0 加到设定值；MIT 帧没有力矩上限，输出力矩 = kp × 误差（主机端由 `guard-tqe` 把关，见下） |
 
 - 角度都是相对存好的零位（度），速度 deg/s，力矩 Nm；kp 单位 Nm/圈，kd 单位 Nm·s/圈。
 - 轨迹：`hold`（position / impedance 保持在 center；velocity / torque 保持 amp 不变）、`step`（0.5 s 时跳变 amp）、`sine`（振幅在 ramp 秒内逐渐加上）、`square`。
+- `file`（2026-12-09，position / impedance）：`--profile file --file X.csv` 回放一条轨迹。CSV 每行是 `t_s` 加上每个电机一对 `pos_deg, vel_dps`（按 `--id` 的顺序，角度相对零位），线性插值；`--duration` 默认取最后的 t + 0.5 s。**任何一个关节离第一行超过 3° 就拒绝启动**：impedance 只靠 gain ramp 把关节拉过去，2026-12-09 起点差 50° 时 0.1 s 内就到了 360 deg/s 的速度上限。先 `go-zero`（或者先把关节移到起点）。
 - `--center` 默认取关节当前的位置。关节离第一个参考点多远都可以启动（`max-start-deg` 已去掉，2026-12-01）：position 的参考点从关节当前位置按 vel-max / acc 平滑过去；impedance 的 kp / kd 在 `gain-ramp` 秒内从 0 加上去，所以离得远时不要把 `gain-ramp` 设成 0。
 - 默认参数在 `config/control.conf`。查找顺序：命令行 > `[mode.id]` > `[mode]` > `[common.id]` > `[common]` > 内置默认值；命令行里给一个值表示所有电机都用它，给逗号分隔的多个值表示按 `--id` 的顺序分别使用。
 - 必须先存过零位。**关节限位目前已经去掉**（2026-12-01，按用户要求，以后写 controller 时再加回来）：`config/motors.conf` 的 `[limits]` 没有条目时，不截取目标值，不在限位前刹车，也不减小朝外的力矩。如果某个 ID 配置了限位：启动时关节在限位外就拒绝，运行中超出限位 3° 立即停止。
 - 一直保留的保护：超速（`safe-vel`，现在是 360 deg/s，也是允许的最大值）、fault、长时间没有回复、adapter 报错，都会触发 brake → stop，Ctrl-C 也一样。
+- 力矩保护 `guard-tqe`（2026-12-09，position / impedance，默认 2 Nm，范围 0.05 到 5）：每一拍发送之前，用最新的状态算出这条 MIT 帧会产生的力矩 kp·(p_ref − p) + kd·(v_ref − v) + 前馈，超过就**不发这条帧**，直接 brake → stop；电机回报的力矩超过也一样。
+- gain 上限（2026-12-09）：kp ≤ 350 Nm/圈，kd ≤ 12 Nm·s/圈（以前是 50 / 2）。kp 能用到多大，用下面的 `kp-sweep` 在真机上测。
 - 输出：运动报告 + 控制误差（position / impedance 是位置跟踪误差，velocity 是速度误差，torque 是力矩误差）+ 通信报告。
 - 库接口 `run_control()`（`include/hts2/control.hpp`）：每一拍调用一次 setpoint 函数，以后整合 9-DOF 时直接接自己的轨迹。
+
+## s2_tool kp-sweep：测 kp 能用到多大（2026-12-09）
+
+```
+./build/s2_tool kp-sweep --id 2 --kp 50,100,150,200,250,300 --dry-run
+./build/s2_tool kp-sweep --id 2 --kp 50,100,150,200,250,300
+```
+
+一次只测一个电机。按给出的顺序逐级加 kp，每一级跑一次 impedance（MIT 0x21），中心是关节开始时的位置：
+
+`gain-ramp + 保持 | 阶跃 | 保持 | 阶跃回来 | 保持 | 正弦（振幅渐入渐出）| 保持`
+
+- 阶跃大小：每一级都让弹簧力矩 kp × 阶跃 = `--step-tqe`（默认 0.6 Nm，大约是 5036 静摩擦的 4 倍），所以 kp 越大阶跃越小（kp 50 时 4.3°，kp 300 时 0.7°），限制在 0.2° 到 5° 之间。也可以用 `--step-deg` 给所有级固定一个值。
+- kd：`--kd auto`（默认）按 `--zeta`（默认 0.7）和 `--inertia` 算。默认惯量是 arm_ctrl 模型里**空载末端**的值（ID 2：0.0304，ID 1：0.0101 kg·m²）。装上工具后惯量会变，第一次扫完以后，用报告里拟合出来的惯量再扫一遍。
+- 每一级算的东西：阶跃的超调、10% 调节时间、稳态误差；用二阶模型加库仑摩擦拟合两次阶跃，得到**惯量 I、摩擦 f、延迟**和实际阻尼比；每段保持末尾的速度 RMS 和高频力矩 RMS（看有没有嗡嗡振）；正弦跟踪误差；峰值力矩；跑完后的温度（查询 0x0C）。
+- 判定：
+  - STOPPED：被安全检查停下（力矩保护、超速、fault 等）。
+  - NOISY：保持段噪声超过第一级的 3 倍，并且超过绝对下限（2 deg/s，0.03 Nm）。第一级只作为基准，不判 NOISY。
+  - OVERSHOOT：超调超过 40%。
+  - HOT：温度超过 60 °C。
+  - OK：以上都没有。
+
+  默认遇到第一个不是 OK 的级就停（`--keep-going` 继续）。级与级之间电机 stop 休息 `--rest` 秒。
+- kp 最大可以给到 1000 Nm/圈（`control` 仍然是 350），用来找真正的上限。力矩保护默认 1.5 Nm（`--guard-tqe`）。`--dry-run` 打印每一级的 kp（Nm/圈 和 Nm/rad）、kd、阻尼比、固有频率、阶跃大小和力矩；如果阶跃本身就超过保护值，会给出警告。
+- 结果保存在 `logs/kp-sweep_<日期>_<时间>/`：summary.txt（表格、最高的 OK 级、拟合惯量、按这个惯量算出的 kd 和 arm_ctrl 用的 wrist gain）、summary.csv、每一级一张图（kpNNN）。
+- 离线测试：`build/sweep_test` 在 pty 上模拟一个电机（I 0.03，f 0.15 Nm，1 kHz 流水线），跑完整的两级扫描，拟合误差在 1% 以内；另外测了力矩保护（超过保护值的帧不会发出）、NOISY 判定，以及没有零位时只发查询帧。
 
 ## s2_tool test：固定测试，输出 PASS / WARN / FAIL
 

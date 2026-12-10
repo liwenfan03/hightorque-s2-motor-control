@@ -314,6 +314,13 @@ ControlReport run_control(Adapter& bus, const std::vector<Motor*>& motors, const
   opt.stop_flag = spec.stop_flag;
   opt.observer = spec.observer;
   for (size_t i = 0; i < n; i++) {
+    if (pos_like && std::isfinite(spec.motors[i].guard_tqe)) {
+      opt.max_tqe.assign(n, INFINITY);
+      break;
+    }
+  }
+  for (size_t i = 0; i < opt.max_tqe.size(); i++) opt.max_tqe[i] = spec.motors[i].guard_tqe;
+  for (size_t i = 0; i < n; i++) {
     const double m = spec.limit_margin_deg / 360;
     opt.pos_window.push_back({zero_eff[i] + lim[i].min - m, zero_eff[i] + lim[i].max + m});
   }
