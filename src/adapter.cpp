@@ -113,7 +113,8 @@ Adapter::Adapter(const std::string& path) : path_(path) {
     if (found.empty()) throw std::runtime_error("no CAN-FD USB adapter found (looked for /dev/cu.usbmodem*). Is it plugged in?");
     path_ = found.front();
   }
-  fd_ = ::open(path_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+  // O_CLOEXEC: a program we start (the live window) must not inherit the port and keep it busy (2026-12-01)
+  fd_ = ::open(path_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
   if (fd_ < 0) throw std::runtime_error("cannot open " + path_ + ": " + std::strerror(errno));
   ::ioctl(fd_, TIOCEXCL);  // exclusive: no second program interleaving lines
   termios tio{};

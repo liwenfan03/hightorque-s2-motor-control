@@ -527,6 +527,7 @@ struct LivePlot::Impl {
         for (;;) {
           const int fd = ::accept(lfd, nullptr, nullptr);
           if (fd < 0) break;
+          ::fcntl(fd, F_SETFD, FD_CLOEXEC);
           ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
 #if defined(SO_NOSIGPIPE)
           int one = 1;
@@ -542,6 +543,7 @@ struct LivePlot::Impl {
   bool listen_on(int p) {
     lfd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) return false;
+    ::fcntl(lfd, F_SETFD, FD_CLOEXEC);  // never inherited by the window / browser we start
     int one = 1;
     ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in a{};
@@ -589,9 +591,16 @@ LivePlot::LivePlot(const Options& opt) : p_(std::make_unique<Impl>()) {
   posix_spawn_file_actions_init(&fa);
   posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
   posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+  posix_spawnattr_t at;
+  posix_spawnattr_init(&at);
+#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+  posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);  // only fds 0 / 1 / 2
+#endif
   char* argv[] = {const_cast<char*>(opener), const_cast<char*>(u.c_str()), nullptr};
   pid_t pid = -1;
-  if (posix_spawnp(&pid, opener, &fa, nullptr, argv, environ) == 0) p_->browser = pid;
+  if (posix_spawnp(&pid, opener, &fa, &at, argv, environ) == 0) p_->browser = pid;
+  posix_spawnattr_destroy(&at);
   posix_spawn_file_actions_destroy(&fa);
 }
 

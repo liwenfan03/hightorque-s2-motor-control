@@ -116,7 +116,11 @@ inline bool start_viewer(int port, const std::string& log) {
   posix_spawn_file_actions_adddup2(&fa, 1, 2);
   posix_spawnattr_t at;
   posix_spawnattr_init(&at);
-  posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+  short flags = POSIX_SPAWN_SETPGROUP;
+#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+  flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;  // macOS: the window gets only fds 0 / 1 / 2, never the serial port
+#endif
+  posix_spawnattr_setflags(&at, flags);
   posix_spawnattr_setpgroup(&at, 0);
   char* argv[] = {const_cast<char*>(py.c_str()), const_cast<char*>(script.c_str()), const_cast<char*>("--port"),
                   const_cast<char*>(ps.c_str()), nullptr};
