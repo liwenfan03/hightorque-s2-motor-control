@@ -1,8 +1,13 @@
 # hightorque_s2 — 高擎 S2 电机（4530 / 5036）的 C++ host 驱动
 
+> **HighTorque S2 motors only: 4530_02 + 5036_02 (firmware 0.6.0, vendor SDK 4.1.0 protocol).**
+> C++17 host driver over a mjbots fdcanusb (CAN-FD, 1 Mbps / 5 Mbps BRS), macOS / Linux: 1 kHz pipelined control of two motors, safety checks every tick, per-run plots and link reports.
+>
+> **只适用于高擎 S2 新电机：4530_02 + 5036_02。** 旧电机 4438 / 5047（旧协议 v3.1.2）请用另一个 repo [hightorque-motor-control](https://github.com/liwenfan03/hightorque-motor-control)。两套协议不兼容，不要混用。
+
 这是新协议（厂家 SDK 4.1.0 /《高擎S2电机 FDCAN 通信协议解析手册》）的驱动，在 Mac 或 Linux 上通过 USB CAN-FD adapter（fdcanusb）控制电机。
 
-旧电机（4438 / 5047，旧协议 v3.1.2）的驱动在另一个项目 `~/Documents/research/motor_control` 里。**两套协议不兼容**：旧工具发出的帧，新电机会当成运动指令执行，详见 [docs/protocol_notes.md](docs/protocol_notes.md) 的事故记录，反过来也一样。
+旧电机（4438 / 5047，旧协议 v3.1.2）的驱动在另一个项目 [hightorque-motor-control](https://github.com/liwenfan03/hightorque-motor-control)（本地 `~/Documents/research/motor_control`）里。**两套协议不兼容**：旧工具发出的帧，新电机会当成运动指令执行，详见 [docs/protocol_notes.md](docs/protocol_notes.md) 的事故记录，反过来也一样。
 
 ## 当前状态（2026-12-01）
 
